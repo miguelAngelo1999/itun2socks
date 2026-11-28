@@ -145,11 +145,12 @@ type SettingCfg struct {
 	BypassCidrs     []string `json:"bypassCidrs,omitempty"`
 	BypassProcesses []string `json:"bypassProcesses,omitempty"`
 
-	// SendAppIdentity controls whether Lux sends hop-by-hop X-Lux-App* headers
-	// on upstream HTTP CONNECT handshakes (nil defaults to true).
-	SendAppIdentity   *bool   `json:"sendAppIdentity,omitempty"`
-	AppIdentitySecret string  `json:"appIdentitySecret,omitempty"`
-	Mitm              MitmCfg `json:"mitm,omitempty"`
+	// SendAppIdentity controls whether Lux sends hop-by-hop X-Lux-App* / X-Lux-Token
+	// headers on upstream HTTP CONNECT handshakes (nil defaults to true).
+	SendAppIdentity    *bool   `json:"sendAppIdentity,omitempty"`
+	AppIdentitySecret  string  `json:"appIdentitySecret,omitempty"`
+	DeviceIdentityFile string  `json:"deviceIdentityFile,omitempty"`
+	Mitm               MitmCfg `json:"mitm,omitempty"`
 }
 
 // MitmCfg persists Lux's opt-in HTTPS inspection settings for URL-based rules.

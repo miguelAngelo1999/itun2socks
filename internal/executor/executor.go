@@ -351,6 +351,7 @@ func ApplyRuntimeSettings(s configuration.SettingCfg) {
 	initMitmCallbacks()
 	sendAppID := s.EffectiveSendAppIdentity()
 	outbound.SetAppIdentityConfig(sendAppID, s.AppIdentitySecret)
+	outbound.SetDeviceIdentityFile(s.DeviceIdentityFile)
 	tunnel.UpdateShouldFindTcpProcess(s.ShouldFindProcess || sendAppID || s.Mitm.Enabled)
 	mitm.DefaultEngine.UpdateConfig(mitm.Config{
 		Enabled:            s.Mitm.Enabled,

@@ -229,7 +229,7 @@ func (h *Http) connectVia(c net.Conn, metadata *C.Metadata) error {
 		auth := h.viaUser + ":" + h.viaPass
 		req.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(auth)))
 	}
-	applyAppIdentityHeaders(req.Header, metadata, h.addr, h.sendAppIdentity, h.appIdentitySecret)
+	applyAppIdentityHeaders(req.Header, metadata, h.addr, h.viaUser, h.sendAppIdentity, h.appIdentitySecret)
 	if err := req.Write(c); err != nil {
 		return err
 	}
@@ -262,7 +262,7 @@ func (h *Http) shakeHand(metadata *C.Metadata, rw io.ReadWriter) error {
 		req.Header.Add("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(auth)))
 	}
 
-	applyAppIdentityHeaders(req.Header, metadata, addr, h.sendAppIdentity, h.appIdentitySecret)
+	applyAppIdentityHeaders(req.Header, metadata, addr, h.user, h.sendAppIdentity, h.appIdentitySecret)
 
 	if err := req.Write(rw); err != nil {
 		return err
