@@ -3,6 +3,9 @@
 package sysproxy
 
 import (
+	"bytes"
+	"crypto/sha1"
+	"encoding/pem"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +14,7 @@ import (
 
 	"github.com/igoogolx/itun2socks/internal/constants"
 	"github.com/igoogolx/itun2socks/pkg/log"
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
@@ -21,7 +25,29 @@ import (
 var (
 	user32              = syscall.NewLazyDLL("user32.dll")
 	procSendMessageTime = user32.NewProc("SendMessageTimeoutW")
+
+	crypt32                     = windows.NewLazySystemDLL("crypt32.dll")
+	procCertOpenStore           = crypt32.NewProc("CertOpenStore")
+	procCertCloseStore          = crypt32.NewProc("CertCloseStore")
+	procCertEnumCertsInStore    = crypt32.NewProc("CertEnumCertificatesInStore")
 )
+
+const (
+	certStoreProvSystemW        = 10
+	certStoreOpenExistingFlag   = 0x00004000
+	certStoreReadOnlyFlag       = 0x00008000
+	certSystemStoreCurrentUser  = 1 << 16
+	certSystemStoreLocalMachine = 2 << 16
+	x509ASNAndPkcs7Encoding     = 0x00010001
+)
+
+type winCertContext struct {
+	CertEncodingType uint32
+	EncodedCert      *byte
+	Length           uint32
+	CertInfo         uintptr
+	Store            uintptr
+}
 
 const (
 	hwndBroadcast   = 0xffff
@@ -55,6 +81,67 @@ func broadcastEnvChange() {
 // Scanning all three (not just Root) is what guarantees the proxy's CA is
 // captured regardless of which store it landed in. Certs are de-duplicated by
 // thumbprint so a cert present in several stores is emitted once.
+func exportProxyCACertsNative(bundlePath string) int {
+	if procCertOpenStore.Find() != nil || procCertEnumCertsInStore.Find() != nil || procCertCloseStore.Find() != nil {
+		return 0
+	}
+	seen := make(map[[20]byte]struct{})
+	var buf bytes.Buffer
+	locations := []uint32{certSystemStoreCurrentUser, certSystemStoreLocalMachine}
+	stores := []string{"Root", "CA", "AuthRoot"}
+	count := 0
+
+	for _, loc := range locations {
+		for _, storeName := range stores {
+			namePtr, err := windows.UTF16PtrFromString(storeName)
+			if err != nil {
+				continue
+			}
+			flags := loc | certStoreOpenExistingFlag | certStoreReadOnlyFlag
+			hStore, _, _ := procCertOpenStore.Call(
+				uintptr(certStoreProvSystemW),
+				uintptr(x509ASNAndPkcs7Encoding),
+				0,
+				uintptr(flags),
+				uintptr(unsafe.Pointer(namePtr)),
+			)
+			if hStore == 0 {
+				continue
+			}
+			var prev uintptr
+			for {
+				ctxPtr, _, _ := procCertEnumCertsInStore.Call(hStore, prev)
+				if ctxPtr == 0 {
+					break
+				}
+				prev = ctxPtr
+				ctx := (*winCertContext)(unsafe.Pointer(ctxPtr))
+				if ctx.EncodedCert == nil || ctx.Length == 0 || ctx.Length > 1<<20 {
+					continue
+				}
+				raw := unsafe.Slice(ctx.EncodedCert, ctx.Length)
+				sum := sha1.Sum(raw)
+				if _, dup := seen[sum]; dup {
+					continue
+				}
+				seen[sum] = struct{}{}
+				_ = pem.Encode(&buf, &pem.Block{Type: "CERTIFICATE", Bytes: raw})
+				count++
+			}
+			_, _, _ = procCertCloseStore.Call(hStore, 0)
+		}
+	}
+
+	if count == 0 || buf.Len() == 0 {
+		return 0
+	}
+	if err := os.WriteFile(bundlePath, buf.Bytes(), 0644); err != nil {
+		log.Warnln("[sysproxy] exportProxyCACerts native write failed: %v", err)
+		return 0
+	}
+	return count
+}
+
 func exportProxyCACerts() string {
 	bundlePath := filepath.Join(constants.Path.HomeDir(), "proxy_ca_bundle.pem")
 	if err := os.MkdirAll(filepath.Dir(bundlePath), 0755); err != nil {
@@ -62,8 +149,15 @@ func exportProxyCACerts() string {
 		return ""
 	}
 
-	// PowerShell: walk every (location, store) pair, dedupe by thumbprint, emit
-	// base64 PEM for each unique cert.
+	// Fast native Win32 crypt32.dll enumeration — works on Windows 7 through
+	// Windows 11 with zero PowerShell spawn (even when PowerShell is restricted
+	// or still on PowerShell 2.0).
+	if count := exportProxyCACertsNative(bundlePath); count > 0 {
+		log.Infoln("[sysproxy] exported %d trusted CAs (Root+CA+AuthRoot) via crypt32 to %s", count, bundlePath)
+		return bundlePath
+	}
+
+	// Fallback: PowerShell Cert:\ provider.
 	ps := `$ErrorActionPreference='SilentlyContinue';` +
 		`$seen=@{};$out=@();` +
 		`foreach($loc in 'CurrentUser','LocalMachine'){` +
@@ -78,7 +172,9 @@ func exportProxyCACerts() string {
 		`};` +
 		`Set-Content -Path '` + bundlePath + `' -Value ($out -join "` + "`n" + `") -Encoding ascii`
 
-	if err := exec.Command("powershell", "-NonInteractive", "-NoProfile", "-Command", ps).Run(); err != nil {
+	cmd := exec.Command("powershell", "-NonInteractive", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if err := cmd.Run(); err != nil {
 		log.Warnln("[sysproxy] exportProxyCACerts: powershell export failed: %v", err)
 		return ""
 	}

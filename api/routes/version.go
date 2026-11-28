@@ -6,6 +6,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/render"
 	"github.com/igoogolx/itun2socks/internal/constants"
+	"github.com/igoogolx/itun2socks/internal/oscompat"
 )
 
 func versionRouter() http.Handler {
@@ -17,5 +18,6 @@ func versionRouter() http.Handler {
 func getVersion(w http.ResponseWriter, r *http.Request) {
 	render.JSON(w, r, render.M{
 		"version": constants.Version,
+		"compat":  oscompat.Current(),
 	})
 }

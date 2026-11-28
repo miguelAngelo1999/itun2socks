@@ -47,6 +47,15 @@ func authentication(next http.Handler) http.Handler {
 			return
 		}
 
+		// Same-origin HttpOnly cookie set by /legacy?token=... for the built-in
+		// Windows 7 / legacy browser dashboard.
+		if c, err := r.Cookie("lux_token"); err == nil && c != nil && c.Value != "" {
+			if safeEuqal(c.Value, serverSecret) {
+				next.ServeHTTP(w, r)
+				return
+			}
+		}
+
 		header := r.Header.Get("Authorization")
 		bearer, token, found := strings.Cut(header, " ")
 
@@ -78,6 +87,8 @@ func Start(addr string, secret string) error {
 	}))
 	r.Use(middleware.Heartbeat("/ping"))
 	r.Get("/crl.der", serveMitmCRL)
+	r.Get("/legacy", serveLegacyDashboard)
+	r.Get("/legacy/", serveLegacyDashboard)
 	r.Mount("/debug", middleware.Profiler())
 	r.Group(func(r chi.Router) {
 		r.Use(authentication)

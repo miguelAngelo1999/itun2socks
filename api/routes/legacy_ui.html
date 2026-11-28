@@ -1,0 +1,532 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lux — Legacy Control Panel</title>
+<style>
+  :root{--bg:#0f172a;--card:#1e293b;--border:#334155;--text:#f1f5f9;--muted:#94a3b8;--accent:#38bdf8;--ok:#22c55e;--warn:#f59e0b;--err:#ef4444;}
+  *{box-sizing:border-box}
+  body{margin:0;font-family:"Segoe UI",Tahoma,Arial,sans-serif;background:var(--bg);color:var(--text);font-size:14px;line-height:1.45}
+  .wrap{max-width:960px;margin:0 auto;padding:18px 16px 40px}
+  .header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px}
+  .brand{display:flex;align-items:center;gap:10px}
+  .brand h1{margin:0;font-size:20px;font-weight:700}
+  .badge{display:inline-block;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:600;background:#1e3a5f;color:#7dd3fc}
+  .badge.ok{background:#14532d;color:#86efac}
+  .badge.off{background:#334155;color:#cbd5e1}
+  .banner{background:#1c2a3a;border:1px solid #2b4c6f;border-left:4px solid var(--warn);border-radius:8px;padding:10px 14px;margin-bottom:14px;font-size:13px}
+  .banner ul{margin:6px 0 0 18px;padding:0}
+  .card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:14px 16px;margin-bottom:14px}
+  .row{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+  .between{justify-content:space-between}
+  .tabs{display:flex;gap:6px;margin-bottom:14px;border-bottom:1px solid var(--border);padding-bottom:8px;flex-wrap:wrap}
+  .tab{background:transparent;color:var(--muted);border:1px solid transparent;padding:7px 14px;border-radius:7px;cursor:pointer;font-weight:600}
+  .tab.active{background:#0ea5e922;color:var(--accent);border-color:#0ea5e955}
+  .panel{display:none}.panel.active{display:block}
+  button{background:#0284c7;color:#fff;border:0;border-radius:7px;padding:8px 14px;font-weight:600;cursor:pointer;font-size:13px}
+  button:hover{background:#0369a1}
+  button.sec{background:#334155;color:#e2e8f0}
+  button.sec:hover{background:#475569}
+  button.ok{background:#16a34a} button.ok:hover{background:#15803d}
+  button.danger{background:#dc2626} button.danger:hover{background:#b91c1c}
+  button:disabled{opacity:.5;cursor:not-allowed}
+  input,select{background:#0f172a;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:7px 10px;font-size:13px}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{text-align:left;padding:8px 6px;border-bottom:1px solid var(--border)}
+  th{color:var(--muted);font-weight:600}
+  tr.selected{background:#0ea5e91a}
+  .muted{color:var(--muted);font-size:12px}
+  .toast{position:fixed;right:18px;bottom:18px;background:#1e293b;border:1px solid var(--accent);color:#fff;padding:10px 14px;border-radius:8px;display:none;max-width:380px;z-index:99;box-shadow:0 6px 20px rgba(0,0,0,.4)}
+  .stat-grid{display:flex;gap:16px;flex-wrap:wrap}
+  .stat{background:#0f172a;border:1px solid var(--border);border-radius:8px;padding:8px 14px;min-width:130px}
+  .stat .k{font-size:11px;color:var(--muted);text-transform:uppercase}
+  .stat .v{font-size:16px;font-weight:700;margin-top:2px}
+  .form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin-top:10px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="header">
+    <div class="brand">
+      <h1>Lux</h1>
+      <span id="statusBadge" class="badge off">Disconnected</span>
+      <span id="osBadge" class="badge">Detecting OS...</span>
+    </div>
+    <div class="row">
+      <label class="muted">Mode:</label>
+      <select id="modeSelect" onchange="changeMode()">
+        <option value="system">System Proxy (Recommended)</option>
+        <option value="mixed">Mixed (TUN + System)</option>
+      </select>
+      <button id="toggleBtn" class="ok" onclick="toggleProxy()">Connect</button>
+    </div>
+  </div>
+
+  <div id="compatBanner" class="banner" style="display:none">
+    <strong>Legacy Compatibility Mode Active</strong>
+    <ul id="compatList"></ul>
+  </div>
+
+  <div class="card">
+    <div class="row between">
+      <div class="stat-grid">
+        <div class="stat"><div class="k">Active Proxy</div><div class="v" id="curProxyName">—</div></div>
+        <div class="stat"><div class="k">Mode</div><div class="v" id="curMode">—</div></div>
+        <div class="stat"><div class="k">Version</div><div class="v" id="coreVersion">—</div></div>
+        <div class="stat"><div class="k">Connections</div><div class="v" id="connCount">0</div></div>
+      </div>
+      <div class="row">
+        <button class="sec" onclick="refreshAll()">Refresh</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="tabs">
+    <button class="tab active" onclick="showTab('proxies',this)">Proxies</button>
+    <button class="tab" onclick="showTab('rules',this)">Rules</button>
+    <button class="tab" onclick="showTab('mitm',this)">MITM &amp; Privacy</button>
+    <button class="tab" onclick="showTab('conns',this)">Connections</button>
+  </div>
+
+  <div id="tab-proxies" class="panel active">
+    <div class="card">
+      <div class="row between" style="margin-bottom:10px">
+        <strong>Configured Proxies</strong>
+        <div class="row">
+          <button class="sec" onclick="detectProxies()">Auto-Detect Proxy</button>
+          <button class="sec" onclick="trustSelectedCA()">Trust Upstream CA</button>
+        </div>
+      </div>
+      <table>
+        <thead><tr><th>Name</th><th>Type</th><th>Server</th><th>Delay</th><th>Actions</th></tr></thead>
+        <tbody id="proxyBody"><tr><td colspan="5" class="muted">Loading...</td></tr></tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <strong>Add Proxy</strong>
+      <div class="form-grid">
+        <input id="pName" placeholder="Name (e.g. Office Proxy)">
+        <select id="pType"><option value="http">HTTP</option><option value="socks5">SOCKS5</option></select>
+        <input id="pServer" placeholder="Host / IP (e.g. 10.8.0.1)">
+        <input id="pPort" type="number" placeholder="Port (e.g. 8082)">
+        <input id="pUser" placeholder="Username (optional)">
+        <input id="pPass" type="password" placeholder="Password (optional)">
+      </div>
+      <div style="margin-top:10px"><button onclick="addProxy()">Save Proxy</button></div>
+    </div>
+  </div>
+
+  <div id="tab-rules" class="panel">
+    <div class="card">
+      <div class="row between" style="margin-bottom:10px">
+        <strong>Custom Rules</strong>
+        <span class="muted">Supports DOMAIN-SUFFIX, PROCESS-NAME, URL-PREFIX, URL-KEYWORD, URL-REGEX</span>
+      </div>
+      <div class="row" style="margin-bottom:12px">
+        <select id="rType">
+          <option value="DOMAIN-SUFFIX">DOMAIN-SUFFIX</option>
+          <option value="DOMAIN">DOMAIN</option>
+          <option value="PROCESS-NAME">PROCESS-NAME</option>
+          <option value="URL-PREFIX">URL-PREFIX</option>
+          <option value="URL-KEYWORD">URL-KEYWORD</option>
+          <option value="URL-REGEX">URL-REGEX</option>
+        </select>
+        <input id="rPayload" placeholder="example.com or https://host/path" style="flex:1;min-width:220px">
+        <select id="rPolicy">
+          <option value="DIRECT">DIRECT</option>
+          <option value="PROXY">PROXY</option>
+          <option value="REJECT">REJECT</option>
+        </select>
+        <button onclick="addRule()">Add Rule</button>
+      </div>
+      <table>
+        <thead><tr><th>Rule</th><th>Action</th></tr></thead>
+        <tbody id="rulesBody"><tr><td colspan="2" class="muted">Loading...</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div id="tab-mitm" class="panel">
+    <div class="card">
+      <strong>HTTPS Inspection (MITM) &amp; App Identity Headers</strong>
+      <p class="muted">Inspect HTTPS URL rules locally and forward app identity headers (<code>X-Lux-App*</code>) to compatible upstream proxies on CONNECT.</p>
+      <div class="row" style="margin:10px 0">
+        <label><input type="checkbox" id="chkMitm" onchange="saveMitm()"> Enable HTTPS MITM Inspection</label>
+        <label><input type="checkbox" id="chkAutoSplice" onchange="saveMitm()"> Auto-Splice pinned apps</label>
+        <label><input type="checkbox" id="chkAppId" onchange="saveAppId()"> Send X-Lux-App* headers on CONNECT</label>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <span id="caStatus" class="badge off">CA Status: Unknown</span>
+        <button class="sec" onclick="installMitmCA()">Install Lux Root CA</button>
+        <button class="sec" onclick="uninstallMitmCA()">Remove Lux Root CA</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="tab-conns" class="panel">
+    <div class="card">
+      <div class="row between" style="margin-bottom:10px">
+        <strong>Active Connections</strong>
+        <button class="danger" onclick="closeAllConns()">Close All</button>
+      </div>
+      <table>
+        <thead><tr><th>Destination</th><th>Process</th><th>Rule / Chain</th><th>Data</th></tr></thead>
+        <tbody id="connBody"><tr><td colspan="4" class="muted">No active connections</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+<div id="toast" class="toast"></div>
+
+<script>
+var state = { started: false, setting: null, proxies: [], selectedId: '', compat: null };
+
+function toast(msg) {
+  var el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.display = 'block';
+  clearTimeout(toast._t);
+  toast._t = setTimeout(function(){ el.style.display = 'none'; }, 4000);
+}
+
+function api(method, path, body) {
+  var opts = { method: method, credentials: 'same-origin', headers: {} };
+  if (body !== undefined) {
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  return fetch(path, opts).then(function(res) {
+    if (res.status === 204) return null;
+    return res.text().then(function(txt) {
+      var data = null;
+      try { data = txt ? JSON.parse(txt) : null; } catch(e) { data = txt; }
+      if (!res.ok) {
+        var msg = (data && (data.message || data.error)) || ('HTTP ' + res.status);
+        throw new Error(msg);
+      }
+      return data;
+    });
+  });
+}
+
+function showTab(id, btn) {
+  var panels = document.querySelectorAll('.panel');
+  for (var i = 0; i < panels.length; i++) panels[i].className = 'panel';
+  var tabs = document.querySelectorAll('.tab');
+  for (var i = 0; i < tabs.length; i++) tabs[i].className = 'tab';
+  document.getElementById('tab-' + id).className = 'panel active';
+  btn.className = 'tab active';
+  if (id === 'conns') loadConns();
+  if (id === 'rules') loadRules();
+  if (id === 'mitm') loadMitm();
+}
+
+function fmtBytes(n) {
+  n = Number(n || 0);
+  if (n < 1024) return n + ' B';
+  if (n < 1048576) return (n/1024).toFixed(1) + ' KB';
+  return (n/1048576).toFixed(1) + ' MB';
+}
+
+function renderStatus() {
+  var b = document.getElementById('statusBadge');
+  var btn = document.getElementById('toggleBtn');
+  if (state.started) {
+    b.textContent = 'Connected'; b.className = 'badge ok';
+    btn.textContent = 'Disconnect'; btn.className = 'danger';
+  } else {
+    b.textContent = 'Disconnected'; b.className = 'badge off';
+    btn.textContent = 'Connect'; btn.className = 'ok';
+  }
+}
+
+function loadVersionAndCompat() {
+  return api('GET', '/version').then(function(v) {
+    if (!v) return;
+    document.getElementById('coreVersion').textContent = v.version || '—';
+    var c = v.compat;
+    state.compat = c;
+    if (c) {
+      document.getElementById('osBadge').textContent = (c.osName || c.goos) + (c.isLegacy ? ' (Legacy Mode)' : '');
+      var reasons = c.adaptationReasons || [];
+      if (c.isLegacy || reasons.length > 0) {
+        var ul = document.getElementById('compatList');
+        ul.innerHTML = '';
+        for (var i = 0; i < reasons.length; i++) {
+          var li = document.createElement('li');
+          li.textContent = reasons[i];
+          ul.appendChild(li);
+        }
+        document.getElementById('compatBanner').style.display = 'block';
+      }
+      if (c.autoAdaptedMode) {
+        document.getElementById('curMode').textContent = c.autoAdaptedMode + ' (auto)';
+      }
+    }
+  });
+}
+
+function loadStatusAndSetting() {
+  return Promise.all([api('GET', '/manager/status'), api('GET', '/setting')]).then(function(arr) {
+    state.started = !!(arr[0] && arr[0].isStarted);
+    renderStatus();
+    if (arr[1] && arr[1].setting) {
+      state.setting = arr[1].setting;
+      var m = state.setting.mode || 'system';
+      document.getElementById('modeSelect').value = (m === 'mixed' || m === 'tun') ? 'mixed' : 'system';
+      document.getElementById('curMode').textContent = (state.compat && state.compat.autoAdaptedMode) ? (state.compat.autoAdaptedMode + ' (auto)') : m;
+      var sendApp = state.setting.sendAppIdentity !== false;
+      document.getElementById('chkAppId').checked = sendApp;
+    }
+  });
+}
+
+function loadProxies() {
+  return api('GET', '/proxies').then(function(d) {
+    state.proxies = (d && d.proxies) || [];
+    state.selectedId = (d && d.selectedId) || '';
+    var tb = document.getElementById('proxyBody');
+    tb.innerHTML = '';
+    var curName = 'None';
+    if (state.proxies.length === 0) {
+      tb.innerHTML = '<tr><td colspan="5" class="muted">No proxies configured yet. Use Auto-Detect or Add Proxy below.</td></tr>';
+    }
+    for (var i = 0; i < state.proxies.length; i++) {
+      var p = state.proxies[i];
+      var sel = p.id === state.selectedId;
+      if (sel) curName = p.name || p.server || p.id;
+      var tr = document.createElement('tr');
+      if (sel) tr.className = 'selected';
+      var delayTxt = (p.delay > 0) ? (p.delay + ' ms') : (p.delay === -1 ? 'Failed' : '—');
+      tr.innerHTML =
+        '<td>' + esc(p.name || 'Unnamed') + (sel ? ' <span class="badge ok">Active</span>' : '') + '</td>' +
+        '<td>' + esc(p.type || 'http') + '</td>' +
+        '<td>' + esc((p.server || '') + (p.port ? ':' + p.port : (p.pacUrl ? ' (PAC)' : ''))) + '</td>' +
+        '<td>' + esc(delayTxt) + '</td>' +
+        '<td class="row">' +
+          (sel ? '' : '<button class="sec" onclick="selectProxy(\'' + escAttr(p.id) + '\')">Select</button>') +
+          '<button class="sec" onclick="testDelay(\'' + escAttr(p.id) + '\')">Test</button>' +
+          '<button class="danger" onclick="deleteProxy(\'' + escAttr(p.id) + '\')">Delete</button>' +
+        '</td>';
+      tb.appendChild(tr);
+    }
+    document.getElementById('curProxyName').textContent = curName;
+  });
+}
+
+function esc(s){ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+function escAttr(s){ return esc(s).replace(/'/g,'&#39;'); }
+
+function toggleProxy() {
+  var btn = document.getElementById('toggleBtn');
+  btn.disabled = true;
+  var p = state.started ? api('POST', '/manager/stop') : api('POST', '/manager/start');
+  p.then(function() {
+    toast(state.started ? 'Disconnected' : 'Connected');
+    return refreshAll();
+  }).catch(function(e) {
+    toast('Error: ' + e.message);
+  }).then(function(){ btn.disabled = false; });
+}
+
+function changeMode() {
+  if (!state.setting) return;
+  var nextMode = document.getElementById('modeSelect').value;
+  var s = JSON.parse(JSON.stringify(state.setting));
+  s.mode = nextMode;
+  api('PUT', '/setting', s).then(function() {
+    toast('Mode set to ' + nextMode + (state.started ? ' (reconnecting...)' : ''));
+    if (state.started) {
+      return api('POST', '/manager/stop').then(function(){ return api('POST', '/manager/start'); });
+    }
+  }).then(refreshAll).catch(function(e){ toast('Mode change failed: ' + e.message); });
+}
+
+function selectProxy(id) {
+  api('POST', '/selected/proxy', { id: id }).then(function() {
+    toast('Proxy switched');
+    return loadProxies();
+  }).catch(function(e){ toast('Switch failed: ' + e.message); });
+}
+
+function testDelay(id) {
+  toast('Testing proxy latency...');
+  api('GET', '/proxies/delay/' + encodeURIComponent(id)).then(function(d) {
+    if (d && d.delay > 0) toast('Latency: ' + d.delay + ' ms');
+    else if (d && d.certError) toast('TLS cert untrusted — click "Trust Upstream CA"');
+    else toast('Proxy test failed: ' + ((d && d.error) || 'unreachable'));
+    return loadProxies();
+  }).catch(function(e){ toast('Test error: ' + e.message); });
+}
+
+function addProxy() {
+  var name = document.getElementById('pName').value.trim();
+  var type = document.getElementById('pType').value;
+  var server = document.getElementById('pServer').value.trim();
+  var port = parseInt(document.getElementById('pPort').value, 10);
+  var username = document.getElementById('pUser').value.trim();
+  var password = document.getElementById('pPass').value;
+  if (!server || !port) { toast('Server and Port are required'); return; }
+  var payload = { proxy: { name: name || (server + ':' + port), type: type, server: server, port: port } };
+  if (username) payload.proxy.username = username;
+  if (password) payload.proxy.password = password;
+  api('PUT', '/proxies', payload).then(function() {
+    toast('Proxy added');
+    document.getElementById('pName').value = '';
+    document.getElementById('pServer').value = '';
+    document.getElementById('pPort').value = '';
+    document.getElementById('pUser').value = '';
+    document.getElementById('pPass').value = '';
+    return loadProxies();
+  }).catch(function(e){ toast('Add failed: ' + e.message); });
+}
+
+function deleteProxy(id) {
+  if (!confirm('Delete this proxy?')) return;
+  api('DELETE', '/proxies', { ids: [id] }).then(function() {
+    toast('Proxy deleted');
+    return loadProxies();
+  }).catch(function(e){ toast('Delete failed: ' + e.message); });
+}
+
+function detectProxies() {
+  toast('Scanning network for proxies...');
+  api('POST', '/proxies/detect', {}).then(function(d) {
+    var list = (d && (d.proxies || d.found)) || [];
+    toast('Detection finished (' + list.length + ' found)');
+    return loadProxies();
+  }).catch(function(e){ toast('Detect error: ' + e.message); });
+}
+
+function trustSelectedCA() {
+  var sel = null;
+  for (var i = 0; i < state.proxies.length; i++) if (state.proxies[i].id === state.selectedId) sel = state.proxies[i];
+  var host = sel && sel.server;
+  if (!host) { host = prompt('Enter upstream proxy host/IP to fetch Root CA from:'); }
+  if (!host) return;
+  toast('Installing proxy Root CA from ' + host + '...');
+  api('POST', '/proxies/install-cert', { host: host }).then(function() {
+    toast('Proxy Root CA installed into Windows Root Store');
+  }).catch(function(e){ toast('CA install failed: ' + e.message); });
+}
+
+function loadRules() {
+  api('GET', '/rules/customized').then(function(d) {
+    var tb = document.getElementById('rulesBody');
+    tb.innerHTML = '';
+    var items = (d && (d.rules || d.payload)) || [];
+    if (items.length === 0) {
+      tb.innerHTML = '<tr><td colspan="2" class="muted">No custom rules configured</td></tr>';
+      return;
+    }
+    for (var i = 0; i < items.length; i++) {
+      var r = typeof items[i] === 'string' ? items[i] : (items[i].raw || JSON.stringify(items[i]));
+      var tr = document.createElement('tr');
+      tr.innerHTML = '<td><code>' + esc(r) + '</code></td><td><button class="danger" onclick="delRule(\'' + escAttr(r) + '\')">Remove</button></td>';
+      tb.appendChild(tr);
+    }
+  }).catch(function(){});
+}
+
+function addRule() {
+  var t = document.getElementById('rType').value;
+  var p = document.getElementById('rPayload').value.trim();
+  var pol = document.getElementById('rPolicy').value;
+  if (!p) { toast('Enter a domain, process, or URL'); return; }
+  var raw = t + ',' + p + ',' + pol;
+  api('PUT', '/rules/customized', { rules: [raw] }).then(function() {
+    document.getElementById('rPayload').value = '';
+    toast('Rule added: ' + raw);
+    loadRules();
+  }).catch(function(e){ toast('Add rule failed: ' + e.message); });
+}
+
+function delRule(raw) {
+  api('DELETE', '/rules/customized', { rules: [raw] }).then(function() {
+    toast('Rule removed');
+    loadRules();
+  }).catch(function(e){ toast('Remove failed: ' + e.message); });
+}
+
+function loadMitm() {
+  api('GET', '/mitm/status').then(function(m) {
+    if (!m) return;
+    document.getElementById('chkMitm').checked = !!m.enabled;
+    document.getElementById('chkAutoSplice').checked = m.autoSplice !== false;
+    var b = document.getElementById('caStatus');
+    if (m.caTrusted) { b.textContent = 'Lux MITM CA: Trusted'; b.className = 'badge ok'; }
+    else { b.textContent = 'Lux MITM CA: Not Installed'; b.className = 'badge off'; }
+  }).catch(function(){});
+}
+
+function saveMitm() {
+  api('POST', '/mitm/config', {
+    enabled: document.getElementById('chkMitm').checked,
+    autoSplice: document.getElementById('chkAutoSplice').checked
+  }).then(function(){ toast('MITM settings updated'); loadMitm(); })
+    .catch(function(e){ toast('MITM update failed: ' + e.message); });
+}
+
+function saveAppId() {
+  if (!state.setting) return;
+  var s = JSON.parse(JSON.stringify(state.setting));
+  s.sendAppIdentity = document.getElementById('chkAppId').checked;
+  api('PUT', '/setting', s).then(function(){ toast('App identity header setting updated'); loadStatusAndSetting(); })
+    .catch(function(e){ toast('Update failed: ' + e.message); });
+}
+
+function installMitmCA() {
+  api('POST', '/mitm/ca/install', {}).then(function(){ toast('Lux Root CA installed'); loadMitm(); })
+    .catch(function(e){ toast('CA install failed: ' + e.message); });
+}
+
+function uninstallMitmCA() {
+  api('POST', '/mitm/ca/uninstall', {}).then(function(){ toast('Lux Root CA removed'); loadMitm(); })
+    .catch(function(e){ toast('CA remove failed: ' + e.message); });
+}
+
+function loadConns() {
+  api('GET', '/connection').then(function(d) {
+    var list = (d && d.connections) || [];
+    document.getElementById('connCount').textContent = list.length;
+    var tb = document.getElementById('connBody');
+    tb.innerHTML = '';
+    if (list.length === 0) {
+      tb.innerHTML = '<tr><td colspan="4" class="muted">No active connections</td></tr>';
+      return;
+    }
+    for (var i = 0; i < Math.min(list.length, 100); i++) {
+      var c = list[i];
+      var m = c.metadata || {};
+      var dst = (m.host || m.destinationIP || '') + (m.destinationPort ? ':' + m.destinationPort : '');
+      var tr = document.createElement('tr');
+      tr.innerHTML =
+        '<td>' + esc(dst) + '</td>' +
+        '<td>' + esc(m.process || '—') + '</td>' +
+        '<td>' + esc((c.rule || '') + ' → ' + ((c.chains && c.chains.join('/')) || '')) + '</td>' +
+        '<td>' + esc(fmtBytes(c.upload) + ' ↑ / ' + fmtBytes(c.download) + ' ↓') + '</td>';
+      tb.appendChild(tr);
+    }
+  }).catch(function(){});
+}
+
+function closeAllConns() {
+  api('DELETE', '/connection').then(function(){ toast('All connections closed'); loadConns(); })
+    .catch(function(e){ toast('Error: ' + e.message); });
+}
+
+function refreshAll() {
+  return loadVersionAndCompat()
+    .then(loadStatusAndSetting)
+    .then(loadProxies)
+    .then(loadConns)
+    .catch(function(e){ toast('Refresh error: ' + e.message); });
+}
+
+refreshAll();
+setInterval(function(){ loadStatusAndSetting().then(loadConns).catch(function(){}); }, 5000);
+</script>
+</body>
+</html>

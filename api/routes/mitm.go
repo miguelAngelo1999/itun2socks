@@ -302,12 +302,14 @@ func installSystemRootCert(cert *x509.Certificate, pemBytes []byte, filename str
 		}
 		defer os.Remove(tmpPath)
 
-		psCmd := exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
-			fmt.Sprintf("Import-Certificate -FilePath '%s' -CertStoreLocation Cert:\\LocalMachine\\Root -ErrorAction Stop", tmpPath))
-		if psOut, psErr := psCmd.CombinedOutput(); psErr != nil {
-			certutilCmd := exec.Command("certutil.exe", "-addstore", "-f", "Root", tmpPath)
-			if cuOut, cuErr := certutilCmd.CombinedOutput(); cuErr != nil {
-				return fmt.Errorf("windows cert install failed: ps=%s certutil=%s", string(psOut), string(cuOut))
+		// Prefer certutil.exe first so Windows 7 (PowerShell 2.0, no Import-Certificate)
+		// works identically to Windows 10/11 without PowerShell startup overhead.
+		certutilCmd := exec.Command("certutil.exe", "-addstore", "-f", "Root", tmpPath)
+		if cuOut, cuErr := certutilCmd.CombinedOutput(); cuErr != nil {
+			psCmd := exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+				fmt.Sprintf("Import-Certificate -FilePath '%s' -CertStoreLocation Cert:\\LocalMachine\\Root -ErrorAction Stop", tmpPath))
+			if psOut, psErr := psCmd.CombinedOutput(); psErr != nil {
+				return fmt.Errorf("windows cert install failed: certutil=%s ps=%s", string(cuOut), string(psOut))
 			}
 		}
 		if cert != nil && !isCertInSystemStore(cert) {
@@ -340,12 +342,12 @@ func uninstallSystemRootCert(cert *x509.Certificate) error {
 	sha1Hex := strings.ToUpper(hex.EncodeToString(sha1Bytes[:]))
 
 	if runtime.GOOS == "windows" {
-		psCmd := exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
-			fmt.Sprintf("Get-ChildItem Cert:\\LocalMachine\\Root | Where-Object { $_.Thumbprint -eq '%s' } | Remove-Item -ErrorAction Stop", sha1Hex))
-		if psOut, psErr := psCmd.CombinedOutput(); psErr != nil {
-			cuCmd := exec.Command("certutil.exe", "-delstore", "Root", sha1Hex)
-			if cuOut, cuErr := cuCmd.CombinedOutput(); cuErr != nil {
-				return fmt.Errorf("windows cert uninstall failed: ps=%s certutil=%s", string(psOut), string(cuOut))
+		cuCmd := exec.Command("certutil.exe", "-delstore", "Root", sha1Hex)
+		if cuOut, cuErr := cuCmd.CombinedOutput(); cuErr != nil {
+			psCmd := exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+				fmt.Sprintf("Get-ChildItem Cert:\\LocalMachine\\Root | Where-Object { $_.Thumbprint -eq '%s' } | Remove-Item -ErrorAction Stop", sha1Hex))
+			if psOut, psErr := psCmd.CombinedOutput(); psErr != nil {
+				return fmt.Errorf("windows cert uninstall failed: certutil=%s ps=%s", string(cuOut), string(psOut))
 			}
 		}
 		return nil

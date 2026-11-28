@@ -8,6 +8,7 @@ import (
 	"github.com/go-chi/render"
 	"github.com/igoogolx/itun2socks/internal/configuration"
 	"github.com/igoogolx/itun2socks/internal/manager"
+	"github.com/igoogolx/itun2socks/internal/oscompat"
 	"github.com/igoogolx/itun2socks/pkg/log"
 )
 
@@ -28,10 +29,17 @@ func start(w http.ResponseWriter, r *http.Request) {
 		render.JSON(w, r, NewError(err.Error()))
 		return
 	}
+	compat := oscompat.Current()
 	if rawConfig.Setting.Mode != "system" && !IsElevated {
-		render.Status(r, http.StatusForbidden)
-		render.JSON(w, r, NewErrorWithCode("administrator privileges are required to start in non-system proxy mode", NotElevatedErrorCode))
-		return
+		if compat.IsLegacy && compat.GOOS == "windows" {
+			// Legacy Windows (Win7/8) non-elevated start: allow executor.New()
+			// to automatically adapt to System Proxy mode instead of blocking on UAC.
+			log.Warnln(log.FormatLog(log.HubPrefix, "non-elevated start on %s with mode=%s — allowing automatic fallback to system proxy mode"), compat.OSName, rawConfig.Setting.Mode)
+		} else {
+			render.Status(r, http.StatusForbidden)
+			render.JSON(w, r, NewErrorWithCode("administrator privileges are required to start in non-system proxy mode", NotElevatedErrorCode))
+			return
+		}
 	}
 
 	// Atomically cancel any pending captive-portal auto-resume and start manager.

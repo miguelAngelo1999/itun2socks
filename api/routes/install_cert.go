@@ -66,16 +66,17 @@ func installCert(w http.ResponseWriter, r *http.Request) {
 		defer os.Remove(tmpPath)
 
 		// Target Store: Cert:\LocalMachine\Root
-		// Try PowerShell Import-Certificate first
-		psCmd := exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
-			fmt.Sprintf("Import-Certificate -FilePath '%s' -CertStoreLocation Cert:\\LocalMachine\\Root -ErrorAction Stop", tmpPath))
-		psOut, psErr := psCmd.CombinedOutput()
-		if psErr != nil {
-			log.Infoln("[install-cert] PowerShell Import-Certificate note: %v (%s), trying certutil fallback", psErr, string(psOut))
-			certutilCmd := exec.Command("certutil.exe", "-addstore", "-f", "Root", tmpPath)
-			cuOut, cuErr := certutilCmd.CombinedOutput()
-			if cuErr != nil {
-				log.Errorln("[install-cert] windows install failed: ps=%s, certutil=%s", string(psOut), string(cuOut))
+		// Prefer certutil.exe first — works identically on Windows 7 (PowerShell 2.0,
+		// which lacks Import-Certificate) through Windows 11 and avoids PS startup overhead.
+		certutilCmd := exec.Command("certutil.exe", "-addstore", "-f", "Root", tmpPath)
+		cuOut, cuErr := certutilCmd.CombinedOutput()
+		if cuErr != nil {
+			log.Infoln("[install-cert] certutil note: %v (%s), trying PowerShell Import-Certificate fallback", cuErr, string(cuOut))
+			psCmd := exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+				fmt.Sprintf("Import-Certificate -FilePath '%s' -CertStoreLocation Cert:\\LocalMachine\\Root -ErrorAction Stop", tmpPath))
+			psOut, psErr := psCmd.CombinedOutput()
+			if psErr != nil {
+				log.Errorln("[install-cert] windows install failed: certutil=%s, ps=%s", string(cuOut), string(psOut))
 				render.Status(r, http.StatusInternalServerError)
 				render.JSON(w, r, NewError("cert install failed: "+string(cuOut)))
 				return

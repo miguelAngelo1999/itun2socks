@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/igoogolx/itun2socks/internal/blackbox"
+	"github.com/igoogolx/itun2socks/internal/oscompat"
 	"github.com/igoogolx/itun2socks/pkg/log"
 	"go.uber.org/atomic"
 )
@@ -101,11 +102,13 @@ func GetConfigFilePath() (string, error) {
 }
 
 func readFile() (*Config, error) {
+	createdDefault := false
 	if !fileExists(configFilePath.Load()) {
 		err := write(defaultConfigContent)
 		if err != nil {
 			return nil, err
 		}
+		createdDefault = true
 		log.Infoln("%s", log.FormatLog(log.ConfigurationPrefix, "created the default config file"))
 	}
 	c := &Config{}
@@ -119,6 +122,14 @@ func readFile() (*Config, error) {
 		err = json.Unmarshal(defaultConfigContent, c)
 		if err != nil {
 			return nil, fmt.Errorf("fail to parse defalut config file: %v", err)
+		}
+	}
+
+	if createdDefault {
+		if compat := oscompat.Current(); compat.IsLegacy && compat.GOOS == "windows" && compat.RecommendedMode == "system" {
+			c.Setting.Mode = "system"
+			_ = writeFile(*c)
+			log.Infoln(log.FormatLog(log.ConfigurationPrefix, "legacy Windows detected (%s): defaulted proxy mode to system"), compat.OSName)
 		}
 	}
 
@@ -147,8 +158,12 @@ func readFile() (*Config, error) {
 	case "mixed", "tun", "system", "":
 		// valid
 	default:
-		log.Warnln("config: invalid mode %q, resetting to mixed", c.Setting.Mode)
-		c.Setting.Mode = "mixed"
+		fallbackMode := oscompat.Current().RecommendedMode
+		if fallbackMode == "" {
+			fallbackMode = "mixed"
+		}
+		log.Warnln("config: invalid mode %q, resetting to %s", c.Setting.Mode, fallbackMode)
+		c.Setting.Mode = fallbackMode
 	}
 	return c, nil
 }

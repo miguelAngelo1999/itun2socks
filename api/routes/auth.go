@@ -2,7 +2,6 @@ package routes
 
 import (
 	"net/http"
-	"os"
 	"os/exec"
 	"os/user"
 	"runtime"
@@ -87,34 +86,4 @@ func verifyMacOS(password string) (bool, string) {
 		return false, err.Error()
 	}
 	return true, ""
-}
-
-func verifyWindows(password string) (bool, string) {
-	username := os.Getenv("USERNAME")
-	if username == "" {
-		return false, "cannot determine current user"
-	}
-
-	script := `
-Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-public class WinAuth {
-    [DllImport("advapi32.dll", SetLastError=true)]
-    public static extern bool LogonUser(string user, string domain, string pass,
-        int logonType, int logonProvider, out IntPtr token);
-    [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
-}
-"@
-$token = [IntPtr]::Zero
-$ok = [WinAuth]::LogonUser("` + username + `", $env:USERDOMAIN, "` + password + `", 2, 0, [ref]$token)
-if ($token -ne [IntPtr]::Zero) { [WinAuth]::CloseHandle($token) | Out-Null }
-Write-Output $ok
-`
-	cmd := exec.Command("powershell.exe", "-noprofile", "-NonInteractive", "-command", script)
-	out, err := cmd.Output()
-	if err != nil {
-		return false, err.Error()
-	}
-	return strings.TrimSpace(string(out)) == "True", ""
 }

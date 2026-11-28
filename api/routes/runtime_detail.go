@@ -8,6 +8,7 @@ import (
 	"github.com/go-chi/render"
 	"github.com/igoogolx/itun2socks/internal/constants"
 	"github.com/igoogolx/itun2socks/internal/manager"
+	"github.com/igoogolx/itun2socks/internal/oscompat"
 	"github.com/igoogolx/itun2socks/pkg/network_iface"
 )
 
@@ -20,7 +21,12 @@ func runtimeDetailRouter() http.Handler {
 	r := chi.NewRouter()
 	r.Get("/", getDetail)
 	r.Get("/os", getOs)
+	r.Get("/compat", getCompat)
 	return r
+}
+
+func getCompat(w http.ResponseWriter, r *http.Request) {
+	render.JSON(w, r, oscompat.Current())
 }
 
 func getOs(w http.ResponseWriter, r *http.Request) {

@@ -23,9 +23,10 @@ func resolveAppIdentityPlatform(procPath string) AppIdentity {
 		AppId: strings.ToLower(baseExecutableName(procPath)),
 	}
 
-	// Walk up to find enclosing *.app bundle (e.g. /Applications/Google Chrome.app/Contents/MacOS/Google Chrome).
+	target := procPath
 	if idx := strings.Index(procPath, ".app/"); idx > 0 {
 		appBundle := procPath[:idx+4]
+		target = appBundle
 		plistPath := filepath.Join(appBundle, "Contents", "Info.plist")
 		if raw, err := os.ReadFile(plistPath); err == nil {
 			text := string(raw)
@@ -50,12 +51,16 @@ func resolveAppIdentityPlatform(procPath string) AppIdentity {
 				}
 			}
 		}
-		if team := lookupMacTeamID(appBundle); team != "" {
-			id.Signer = team
-		}
-	} else if team := lookupMacTeamID(procPath); team != "" {
-		id.Signer = team
 	}
+
+	// Populate Apple TeamIdentifier asynchronously so older dual-core Intel
+	// Macs never stall the first TLS/CONNECT handshake waiting on codesign.
+	go func(cacheKey, signTarget string, base AppIdentity) {
+		if team := lookupMacTeamID(signTarget); team != "" {
+			base.Signer = team
+			appIdentityCache.Store(cacheKey, base)
+		}
+	}(strings.TrimSpace(procPath), target, id)
 
 	return id
 }

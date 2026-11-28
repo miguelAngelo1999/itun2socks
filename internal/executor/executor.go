@@ -20,6 +20,7 @@ import (
 	localserver "github.com/igoogolx/itun2socks/internal/local_server"
 	"github.com/igoogolx/itun2socks/internal/matcher"
 	"github.com/igoogolx/itun2socks/internal/mitm"
+	"github.com/igoogolx/itun2socks/internal/oscompat"
 	"github.com/igoogolx/itun2socks/internal/pac"
 	"github.com/igoogolx/itun2socks/internal/proxy_handler"
 	"github.com/igoogolx/itun2socks/internal/tunnel"
@@ -363,19 +364,42 @@ func ApplyRuntimeSettings(s configuration.SettingCfg) {
 
 func New() (Client, error) {
 	cResolver.DefaultResolver = nil
+	oscompat.ClearModeAdaptation()
 	rawConfig, err := configuration.Read()
 	if err != nil {
 		return nil, err
 	}
 	ApplyRuntimeSettings(rawConfig.Setting)
-	if rawConfig.Setting.Mode == "tun" {
-		return newTun(true)
+	compat := oscompat.Current()
+	mode := rawConfig.Setting.Mode
+	if mode == "" {
+		mode = compat.RecommendedMode
+		if mode == "" {
+			mode = "mixed"
+		}
 	}
-	if rawConfig.Setting.Mode == "system" {
+	if mode == "tun" {
+		client, err := newTun(true)
+		if err != nil && compat.IsLegacy && compat.GOOS == "windows" {
+			reason := fmt.Sprintf("TUN/Wintun unavailable on %s (%v) — automatically switched to System Proxy mode", compat.OSName, err)
+			log.Warnln(log.FormatLog(log.ExecutorPrefix, "%s"), reason)
+			oscompat.RecordModeAdaptation("system", reason)
+			return newSysProxy()
+		}
+		return client, err
+	}
+	if mode == "system" {
 		return newSysProxy()
 	}
-	if rawConfig.Setting.Mode == "mixed" {
-		return newMixed()
+	if mode == "mixed" {
+		client, err := newMixed()
+		if err != nil && compat.IsLegacy && compat.GOOS == "windows" {
+			reason := fmt.Sprintf("Mixed/Wintun unavailable on %s (%v) — automatically switched to System Proxy mode", compat.OSName, err)
+			log.Warnln(log.FormatLog(log.ExecutorPrefix, "%s"), reason)
+			oscompat.RecordModeAdaptation("system", reason)
+			return newSysProxy()
+		}
+		return client, err
 	}
-	return nil, fmt.Errorf("invalid proxy mode: %v", rawConfig.Setting.Mode)
+	return nil, fmt.Errorf("invalid proxy mode: %v", mode)
 }

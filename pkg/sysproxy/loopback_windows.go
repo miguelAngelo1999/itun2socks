@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/igoogolx/itun2socks/internal/oscompat"
 	"github.com/igoogolx/itun2socks/pkg/log"
 	"golang.org/x/sys/windows"
 )
@@ -37,6 +38,12 @@ func EnsureUWPLoopbackExemptions() {
 // Microsoft Store MSIX apps (e.g. AppleInc.iCloud_*) and provisioned packages
 // are all included when lux_core runs elevated via LuxCoreService (LocalSystem).
 func applyUWPLoopbackExemptions() {
+	compat := oscompat.Current()
+	if !compat.SupportsUWP {
+		log.Infoln("[loopback] skipping UWP loopback exemptions on %s (UWP/AppContainer not present)", compat.OSName)
+		return
+	}
+
 	loopbackMu.Lock()
 	defer loopbackMu.Unlock()
 
