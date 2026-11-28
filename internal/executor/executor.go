@@ -3,8 +3,11 @@ package executor
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/igoogolx/itun2socks/internal/cfg"
@@ -12,15 +15,20 @@ import (
 	"github.com/igoogolx/itun2socks/internal/cfg/local_server"
 	"github.com/igoogolx/itun2socks/internal/configuration"
 	"github.com/igoogolx/itun2socks/internal/conn"
+	"github.com/igoogolx/itun2socks/internal/constants"
 	"github.com/igoogolx/itun2socks/internal/dns"
 	localserver "github.com/igoogolx/itun2socks/internal/local_server"
 	"github.com/igoogolx/itun2socks/internal/matcher"
+	"github.com/igoogolx/itun2socks/internal/mitm"
 	"github.com/igoogolx/itun2socks/internal/pac"
 	"github.com/igoogolx/itun2socks/internal/proxy_handler"
 	"github.com/igoogolx/itun2socks/internal/tunnel"
 	"github.com/igoogolx/itun2socks/pkg/clash/adapter"
+	"github.com/igoogolx/itun2socks/pkg/clash/adapter/outbound"
+	P "github.com/igoogolx/itun2socks/pkg/clash/component/process"
 	cResolver "github.com/igoogolx/itun2socks/pkg/clash/component/resolver"
 	C "github.com/igoogolx/itun2socks/pkg/clash/constant"
+	httpListener "github.com/igoogolx/itun2socks/pkg/clash/listener/http"
 	"github.com/igoogolx/itun2socks/pkg/log"
 	"github.com/igoogolx/itun2socks/pkg/network_iface"
 	sTun "github.com/sagernet/sing-tun"
@@ -69,7 +77,10 @@ func UpdateRule() (string, error) {
 		return "", err
 	}
 	matcher.UpdateRuleEngine(rEngine)
-	log.Infoln(log.FormatLog(log.ExecutorPrefix, "update rule: %v (%d active rules)"), selectedRule, len(raw))
+	initMitmCallbacks()
+	targeted, protected, hasUnanchored := rEngine.ExtractMITMTargets()
+	mitm.DefaultEngine.SetTargets(targeted, protected, hasUnanchored)
+	log.Infoln(log.FormatLog(log.ExecutorPrefix, "update rule: %v (%d active rules, %d MITM targets)"), selectedRule, len(raw), len(targeted))
 	dns.ResetCache()
 	return selectedRule, nil
 }
@@ -208,6 +219,7 @@ func newTun(isLocalServerEnabled bool) (*TunClient, error) {
 	newLocalServer := localserver.NewListener(config.LocalServer.Addr, config.LocalServer.Port)
 	var matchers = []conn.Matcher{
 		config.Rule.ConnMatcher,
+		conn.RejectMitmQuicMatcher,
 	}
 	if config.BlockQuic {
 		matchers = append(matchers, conn.RejectQuicMather)
@@ -250,6 +262,7 @@ func newSysProxy() (*SystemProxyClient, error) {
 	tunnel.UpdateShouldFindProcess(false)
 	conn.UpdateConnMatcher([]conn.Matcher{
 		config.Rule.ConnMatcher,
+		conn.RejectMitmQuicMatcher,
 	})
 	updateNamedProxies()
 	conn.UpdateProxyWithId(config.Proxy, rawConfig.Selected.Proxy)
@@ -288,12 +301,73 @@ func newMixed() (Client, error) {
 	}, nil
 }
 
+var mitmInitOnce sync.Once
+
+type staticPolicyRule struct {
+	policy constants.Policy
+}
+
+func (s staticPolicyRule) Match(string) bool           { return true }
+func (s staticPolicyRule) Value() string               { return "" }
+func (s staticPolicyRule) GetPolicy() constants.Policy { return s.policy }
+func (s staticPolicyRule) Type() constants.RuleType    { return constants.RuleBuiltIn }
+func (s staticPolicyRule) Valid() bool                 { return true }
+
+func initMitmCallbacks() {
+	mitmInitOnce.Do(func() {
+		mitm.DefaultEngine.SetCallbacks(
+			func(ctx context.Context, meta *C.Metadata, policy constants.Policy) (net.Conn, error) {
+				return conn.NewTcpConn(ctx, meta, staticPolicyRule{policy: policy}, network_iface.GetDefaultInterfaceName())
+			},
+			func(fullURL string) (rule_engine.Rule, error) {
+				eng := matcher.GetRuleEngine()
+				if eng == nil {
+					return nil, rule_engine.ErrNotFound
+				}
+				return eng.MatchURL(fullURL)
+			},
+			conn.ResolvePolicyLabel,
+		)
+		httpListener.PlainHTTPURLHandler = func(req *http.Request, remoteAddr, localAddr net.Addr) (*http.Response, bool) {
+			procPath := ""
+			if tunnel.ShouldFindTcpProcess() && remoteAddr != nil && localAddr != nil {
+				if from, err := netip.ParseAddrPort(remoteAddr.String()); err == nil && from.Addr().Unmap().IsLoopback() {
+					if to, err := netip.ParseAddrPort(localAddr.String()); err == nil {
+						if p, err := P.FindProcessPath(C.TCP.String(), netip.AddrPortFrom(from.Addr().Unmap(), from.Port()), to); err == nil {
+							procPath = p
+						}
+					}
+				}
+			}
+			return mitm.DefaultEngine.HandlePlainHTTPProxyRequest(req, procPath)
+		}
+	})
+}
+
+// ApplyRuntimeSettings synchronizes runtime globals (app identity headers,
+// TCP process lookup, and MITM config) from the persisted SettingCfg.
+func ApplyRuntimeSettings(s configuration.SettingCfg) {
+	initMitmCallbacks()
+	sendAppID := s.EffectiveSendAppIdentity()
+	outbound.SetAppIdentityConfig(sendAppID, s.AppIdentitySecret)
+	tunnel.UpdateShouldFindTcpProcess(s.ShouldFindProcess || sendAppID || s.Mitm.Enabled)
+	mitm.DefaultEngine.UpdateConfig(mitm.Config{
+		Enabled:            s.Mitm.Enabled,
+		Scope:              s.Mitm.EffectiveScope(),
+		AutoSplice:         s.Mitm.EffectiveAutoSplice(),
+		ProtectRejectRules: s.Mitm.EffectiveProtectRejectRules(),
+		RedactUrlQuery:     s.Mitm.EffectiveRedactUrlQuery(),
+		BypassDomains:      s.Mitm.BypassDomains,
+	})
+}
+
 func New() (Client, error) {
 	cResolver.DefaultResolver = nil
 	rawConfig, err := configuration.Read()
 	if err != nil {
 		return nil, err
 	}
+	ApplyRuntimeSettings(rawConfig.Setting)
 	if rawConfig.Setting.Mode == "tun" {
 		return newTun(true)
 	}

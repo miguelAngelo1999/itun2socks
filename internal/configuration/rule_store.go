@@ -17,10 +17,12 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/igoogolx/itun2socks/internal/cfg/distribution/rule_engine"
 	"github.com/igoogolx/itun2socks/internal/constants"
 )
 
@@ -202,6 +204,29 @@ func DirectBypassEntriesFrom(c Config) []string {
 	}
 
 	for _, r := range effectiveFrom(c) {
+		// Any enabled URL-* rule (even DIRECT!) requires traffic for its target
+		// host to pass through Lux so URL rules can evaluate per-path; never let
+		// the OS system proxy exception list bypass Lux for those hosts.
+		hasUrlCond := false
+		for _, cond := range r.Conditions {
+			rt := constants.RuleType(strings.ToUpper(strings.TrimSpace(cond.Type)))
+			if constants.IsUrlRuleType(rt) {
+				hasUrlCond = true
+				if host, anchored := rule_engine.ExtractHostForURLRule(rt, cond.Value); anchored {
+					if strings.HasPrefix(host, "*.") {
+						blockingSuffixes = append(blockingSuffixes, strings.TrimPrefix(host, "*."))
+					} else {
+						blockingDomains = append(blockingDomains, host)
+					}
+				} else {
+					hasBlockingDomainRegex = true
+				}
+			}
+		}
+		if hasUrlCond {
+			continue
+		}
+
 		if r.Policy.Kind != PolicyKindDirect {
 			for _, cond := range r.Conditions {
 				val := strings.TrimSpace(cond.Value)
@@ -525,8 +550,20 @@ func validate(c Config, r RuleItem) error {
 		return ErrNoConditions
 	}
 	for _, cond := range r.Conditions {
-		if strings.TrimSpace(cond.Type) == "" || strings.TrimSpace(cond.Value) == "" {
+		ct := strings.ToUpper(strings.TrimSpace(cond.Type))
+		cv := strings.TrimSpace(cond.Value)
+		if ct == "" || cv == "" {
 			return fmt.Errorf("condition needs a type and a value")
+		}
+		if ct == string(constants.RuleUrlRegex) || ct == string(constants.RuleDomainRegex) {
+			if _, err := regexp.Compile(cv); err != nil {
+				return fmt.Errorf("invalid regular expression %q: %w", cv, err)
+			}
+		}
+		if ct == string(constants.RuleUrlPrefix) {
+			if _, err := rule_engine.NewUrlRule(constants.RuleUrlPrefix, cv, constants.PolicyProxy); err != nil {
+				return err
+			}
 		}
 	}
 	switch r.Policy.Kind {

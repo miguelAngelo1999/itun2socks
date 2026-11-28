@@ -19,13 +19,15 @@ import (
 
 type Http struct {
 	*Base
-	user      string
-	pass      string
-	tlsConfig *tls.Config
-	Headers   http.Header
-	via       string // upstream proxy address for chaining
-	viaUser   string
-	viaPass   string
+	user              string
+	pass              string
+	tlsConfig         *tls.Config
+	Headers           http.Header
+	via               string // upstream proxy address for chaining
+	viaUser           string
+	viaPass           string
+	sendAppIdentity   *bool
+	appIdentitySecret string
 }
 
 type HttpOption struct {
@@ -42,9 +44,11 @@ type HttpOption struct {
 	// Via is the address of an upstream proxy to reach this proxy through.
 	// Format: "host:port". When set, DialContext first CONNECTs to Via,
 	// then CONNECTs through it to the target. This is proxy chaining.
-	Via         string `proxy:"via,omitempty"`
-	ViaUser     string `proxy:"via-username,omitempty"`
-	ViaPassword string `proxy:"via-password,omitempty"`
+	Via               string `proxy:"via,omitempty"`
+	ViaUser           string `proxy:"via-username,omitempty"`
+	ViaPassword       string `proxy:"via-password,omitempty"`
+	SendAppIdentity   *bool  `proxy:"send-app-identity,omitempty"`
+	AppIdentitySecret string `proxy:"app-identity-secret,omitempty"`
 }
 
 // StreamConn implements C.ProxyAdapter
@@ -76,7 +80,7 @@ func (h *Http) DialContext(ctx context.Context, metadata *C.Metadata, opts ...di
 			return nil, fmt.Errorf("%s via %s connect error: %w", h.addr, h.via, err)
 		}
 		tcpKeepAlive(c)
-		if err = h.connectVia(c); err != nil {
+		if err = h.connectVia(c, metadata); err != nil {
 			c.Close()
 			return nil, fmt.Errorf("%s via %s tunnel error: %w", h.addr, h.via, err)
 		}
@@ -214,7 +218,7 @@ func formatHttpProxyError(proxyLabel string, resp *http.Response) error {
 }
 
 // connectVia tunnels through the upstream proxy to reach this proxy's address.
-func (h *Http) connectVia(c net.Conn) error {
+func (h *Http) connectVia(c net.Conn, metadata *C.Metadata) error {
 	req := &http.Request{
 		Method: http.MethodConnect,
 		URL:    &url.URL{Host: h.addr},
@@ -225,6 +229,7 @@ func (h *Http) connectVia(c net.Conn) error {
 		auth := h.viaUser + ":" + h.viaPass
 		req.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(auth)))
 	}
+	applyAppIdentityHeaders(req.Header, metadata, h.addr, h.sendAppIdentity, h.appIdentitySecret)
 	if err := req.Write(c); err != nil {
 		return err
 	}
@@ -256,6 +261,8 @@ func (h *Http) shakeHand(metadata *C.Metadata, rw io.ReadWriter) error {
 		auth := h.user + ":" + h.pass
 		req.Header.Add("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(auth)))
 	}
+
+	applyAppIdentityHeaders(req.Header, metadata, addr, h.sendAppIdentity, h.appIdentitySecret)
 
 	if err := req.Write(rw); err != nil {
 		return err
@@ -303,12 +310,14 @@ func NewHttp(option HttpOption) *Http {
 			iface: option.Interface,
 			rmark: option.RoutingMark,
 		},
-		user:      option.UserName,
-		pass:      option.Password,
-		tlsConfig: tlsConfig,
-		Headers:   header,
-		via:       option.Via,
-		viaUser:   option.ViaUser,
-		viaPass:   option.ViaPassword,
+		user:              option.UserName,
+		pass:              option.Password,
+		tlsConfig:         tlsConfig,
+		Headers:           header,
+		via:               option.Via,
+		viaUser:           option.ViaUser,
+		viaPass:           option.ViaPassword,
+		sendAppIdentity:   option.SendAppIdentity,
+		appIdentitySecret: option.AppIdentitySecret,
 	}
 }

@@ -14,6 +14,11 @@ import (
 	"github.com/igoogolx/itun2socks/pkg/clash/log"
 )
 
+// PlainHTTPURLHandler is an optional hook (wired by Lux's executor) that
+// evaluates URL-* rules for plain HTTP requests arriving on the local HTTP
+// proxy even when HTTPS MITM is disabled.
+var PlainHTTPURLHandler func(req *http.Request, remoteAddr, localAddr net.Addr) (*http.Response, bool)
+
 func HandleConn(c net.Conn, in chan<- C.ConnContext, cache *cache.LruCache) {
 	client := newClient(c.RemoteAddr(), c.LocalAddr(), in)
 	defer client.CloseIdleConnections()
@@ -71,7 +76,12 @@ func HandleConn(c net.Conn, in chan<- C.ConnContext, cache *cache.LruCache) {
 
 			if request.URL.Scheme == "" || request.URL.Host == "" {
 				resp = responseWith(request, http.StatusBadRequest)
-			} else {
+			} else if PlainHTTPURLHandler != nil {
+				if handledResp, ok := PlainHTTPURLHandler(request, conn.RemoteAddr(), conn.LocalAddr()); ok {
+					resp = handledResp
+				}
+			}
+			if resp == nil {
 				resp, err = client.Do(request)
 				if err != nil {
 					log.Warnln("[TCP], [DIAL_FAIL] HTTP %s %s — %v", request.Method, request.URL.String(), err)

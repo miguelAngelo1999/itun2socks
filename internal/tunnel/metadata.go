@@ -12,13 +12,37 @@ import (
 	"github.com/igoogolx/itun2socks/pkg/log"
 )
 
-var defaultShouldFindProcess bool
-var mux sync.RWMutex
+var (
+	defaultShouldFindProcess    bool
+	defaultShouldFindTcpProcess bool
+	mux                         sync.RWMutex
+)
 
 func UpdateShouldFindProcess(value bool) {
 	mux.Lock()
 	defer mux.Unlock()
 	defaultShouldFindProcess = value
+}
+
+// UpdateShouldFindTcpProcess enables TCP process path resolution independently
+// of UDP so features like X-Lux-App CONNECT headers and per-app MITM auto-splice
+// can identify originating TCP apps without adding sysctl overhead to UDP DNS.
+func UpdateShouldFindTcpProcess(value bool) {
+	mux.Lock()
+	defer mux.Unlock()
+	defaultShouldFindTcpProcess = value
+}
+
+func ShouldFindProcess() bool {
+	mux.RLock()
+	defer mux.RUnlock()
+	return defaultShouldFindProcess
+}
+
+func ShouldFindTcpProcess() bool {
+	mux.RLock()
+	defer mux.RUnlock()
+	return defaultShouldFindProcess || defaultShouldFindTcpProcess
 }
 
 func findProcessPath(metadata constant.Metadata) string {
@@ -48,7 +72,7 @@ func CreateUdpMetadata(srcAddr, destAddr net.UDPAddr) constant.Metadata {
 		metadata.OriginDst = addrPort
 	}
 
-	if defaultShouldFindProcess {
+	if ShouldFindProcess() {
 		metadata.ProcessPath = findProcessPath(metadata)
 	}
 	return metadata
@@ -65,7 +89,7 @@ func CreateTcpMetadata(srcAddr, destAddr net.TCPAddr) constant.Metadata {
 	if addrPort, err := netip.ParseAddrPort(destAddr.String()); err == nil {
 		metadata.OriginDst = addrPort
 	}
-	if defaultShouldFindProcess {
+	if ShouldFindTcpProcess() {
 		metadata.ProcessPath = findProcessPath(metadata)
 	}
 	return metadata

@@ -144,6 +144,57 @@ type SettingCfg struct {
 	PacUrl          string   `json:"pacUrl,omitempty"`
 	BypassCidrs     []string `json:"bypassCidrs,omitempty"`
 	BypassProcesses []string `json:"bypassProcesses,omitempty"`
+
+	// SendAppIdentity controls whether Lux sends hop-by-hop X-Lux-App* headers
+	// on upstream HTTP CONNECT handshakes (nil defaults to true).
+	SendAppIdentity   *bool   `json:"sendAppIdentity,omitempty"`
+	AppIdentitySecret string  `json:"appIdentitySecret,omitempty"`
+	Mitm              MitmCfg `json:"mitm,omitempty"`
+}
+
+// MitmCfg persists Lux's opt-in HTTPS inspection settings for URL-based rules.
+type MitmCfg struct {
+	Enabled            bool     `json:"enabled,omitempty"`
+	Scope              string   `json:"scope,omitempty"` // "targeted" (default) | "broad"
+	AutoSplice         *bool    `json:"autoSplice,omitempty"`
+	ProtectRejectRules *bool    `json:"protectRejectRules,omitempty"`
+	RedactUrlQuery     *bool    `json:"redactUrlQuery,omitempty"`
+	BypassDomains      []string `json:"bypassDomains,omitempty"`
+}
+
+func (m MitmCfg) EffectiveScope() string {
+	if m.Scope == "broad" {
+		return "broad"
+	}
+	return "targeted"
+}
+
+func (m MitmCfg) EffectiveAutoSplice() bool {
+	if m.AutoSplice == nil {
+		return true
+	}
+	return *m.AutoSplice
+}
+
+func (m MitmCfg) EffectiveProtectRejectRules() bool {
+	if m.ProtectRejectRules == nil {
+		return true
+	}
+	return *m.ProtectRejectRules
+}
+
+func (m MitmCfg) EffectiveRedactUrlQuery() bool {
+	if m.RedactUrlQuery == nil {
+		return true
+	}
+	return *m.RedactUrlQuery
+}
+
+func (s SettingCfg) EffectiveSendAppIdentity() bool {
+	if s.SendAppIdentity == nil {
+		return true
+	}
+	return *s.SendAppIdentity
 }
 
 type DnsServer struct {

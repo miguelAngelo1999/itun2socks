@@ -127,6 +127,29 @@ func ParseRawValueWithPolicies(line string, knownProxyIds []string) (Rule, const
 // knownProxyIds. PROTOCOL is tcp or udp.
 func parseRawValueWithProtocol(line string, knownProxyIds []string) (Rule, constants.RuleProtocol, error) {
 	chunks := trimArr(strings.Split(strings.TrimSpace(line), ","))
+	if len(chunks) < 3 {
+		return nil, constants.RuleProtocolAny, fmt.Errorf("invalid rule line: %q", line)
+	}
+
+	// URL payloads (e.g. URL-PREFIX / URL-KEYWORD / URL-REGEX) may contain commas.
+	// Parse TYPE from the front and POLICY (+ optional PROTOCOL) from the back.
+	ruleType := constants.RuleType(chunks[0])
+	if constants.IsUrlRuleType(ruleType) && len(chunks) > 3 {
+		last := chunks[len(chunks)-1]
+		if proto := constants.ParseRuleProtocol(last); proto != constants.RuleProtocolAny {
+			if len(chunks) < 4 {
+				return nil, constants.RuleProtocolAny, fmt.Errorf("invalid rule line: %q", line)
+			}
+			val := strings.Join(chunks[1:len(chunks)-2], ",")
+			pol := chunks[len(chunks)-2]
+			rule, err := parseItem(chunks[0], val, pol, knownProxyIds)
+			return rule, proto, err
+		}
+		val := strings.Join(chunks[1:len(chunks)-1], ",")
+		pol := last
+		rule, err := parseItem(chunks[0], val, pol, knownProxyIds)
+		return rule, constants.RuleProtocolAny, err
+	}
 
 	// A DNS-MAP payload embeds its own separator, so the value chunk is not
 	// necessarily free of punctuation, but the field count is still fixed.
@@ -185,6 +208,10 @@ func parseItem(rawRuleType, value, rawPolicy string, knownProxyIds []string) (Ru
 		rule, err = NewProcessRule(ruleType, value, policy)
 	case constants.RuleDnsMap:
 		rule, err = NewDnsMapRule(value, policy)
+	case constants.RuleUrlPrefix,
+		constants.RuleUrlKeyword,
+		constants.RuleUrlRegex:
+		rule, err = NewUrlRule(ruleType, value, policy)
 	default:
 		err = fmt.Errorf("rule type not match: %v", ruleType)
 	}

@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/igoogolx/itun2socks/internal/conn"
+	"github.com/igoogolx/itun2socks/internal/dns"
+	"github.com/igoogolx/itun2socks/internal/mitm"
 	"github.com/igoogolx/itun2socks/internal/tunnel/statistic"
 	"github.com/igoogolx/itun2socks/pkg/log"
 	"github.com/igoogolx/itun2socks/pkg/network_iface"
@@ -23,21 +25,40 @@ func TcpQueue() chan conn.TcpConnContext {
 
 func handleTCPConn(ct conn.TcpConnContext) {
 	dialStart := time.Now()
-	target := conn.FormatTargetForLog(ct.Metadata())
-	procTag := conn.FormatProcessTag(ct.Metadata())
-	policy := ct.Rule().GetPolicy()
-	policyLabel := conn.ResolvePolicyLabel(policy)
+	localConn := ct.Conn()
+	var remoteConn net.Conn
 
-	remoteConn, err := conn.NewTcpConn(ct.Ctx(), ct.Metadata(), ct.Rule(), network_iface.GetDefaultInterfaceName())
 	defer func() {
 		ct.Wg().Done()
-		if err := closeConn(ct.Conn()); err != nil && !errors.Is(err, net.ErrClosed) {
+		if err := closeConn(localConn); err != nil && !errors.Is(err, net.ErrClosed) {
 			log.Debugln(log.FormatLog(log.TcpPrefix, "fail to close local tcp conn,err: %v"), err)
 		}
 		if err := closeConn(remoteConn); err != nil && !errors.Is(err, net.ErrClosed) {
 			log.Debugln(log.FormatLog(log.TcpPrefix, "fail to close remote tcp conn, err: %v"), err)
 		}
 	}()
+
+	// Opt-in adaptive HTTPS/HTTP MITM inspection (only active when enabled + CA
+	// trusted + host matches Targeted/Broad scope, or plain HTTP URL rules).
+	mitmMeta := *ct.Metadata()
+	if mitmMeta.Host == "" && mitmMeta.DstIP != nil {
+		if cachedHost, ok := dns.GetCachedDnsItem(mitmMeta.DstIP.String()); ok && cachedHost != "" {
+			mitmMeta.Host = cachedHost
+		}
+	}
+	if passthrough, handled := mitm.DefaultEngine.HandleConn(ct.Ctx(), localConn, &mitmMeta, ct.Rule()); handled {
+		return
+	} else if passthrough != nil {
+		localConn = passthrough
+	}
+
+	target := conn.FormatTargetForLog(ct.Metadata())
+	procTag := conn.FormatProcessTag(ct.Metadata())
+	policy := ct.Rule().GetPolicy()
+	policyLabel := conn.ResolvePolicyLabel(policy)
+
+	var err error
+	remoteConn, err = conn.NewTcpConn(ct.Ctx(), ct.Metadata(), ct.Rule(), network_iface.GetDefaultInterfaceName())
 	if err != nil {
 		if tag, denied := ClassifyProxyError(err); denied {
 			log.Warnln(log.FormatLog(log.TcpPrefix, "[DENY] [PROXY_DENIED] [%s] %s%s via %s — %v"), tag, target, procTag, policyLabel, err)
@@ -70,7 +91,7 @@ func handleTCPConn(ct conn.TcpConnContext) {
 	//
 	// CopyConn calls CloseWrite on the peer when a direction reaches EOF, so each
 	// side learns the other has finished, and closes outright on error.
-	relayErr := bufio.CopyConn(ct.Ctx(), ct.Conn(), remoteConn)
+	relayErr := bufio.CopyConn(ct.Ctx(), localConn, remoteConn)
 	upBytes := tracker.UploadTotal.Load()
 	downBytes := tracker.DownloadTotal.Load()
 	if isEarlyUpstreamReset(policy, upBytes, downBytes, time.Since(dialStart), relayErr) {

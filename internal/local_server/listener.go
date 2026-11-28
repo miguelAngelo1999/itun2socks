@@ -3,6 +3,7 @@ package local_server
 import (
 	"context"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/igoogolx/itun2socks/internal/conn"
 	"github.com/igoogolx/itun2socks/internal/tunnel"
 	"github.com/igoogolx/itun2socks/pkg/clash/adapter/inbound"
+	P "github.com/igoogolx/itun2socks/pkg/clash/component/process"
 	C "github.com/igoogolx/itun2socks/pkg/clash/constant"
 	"github.com/igoogolx/itun2socks/pkg/clash/listener/mixed"
 	"github.com/igoogolx/itun2socks/pkg/clash/listener/socks"
@@ -78,7 +80,28 @@ func process() {
 	}
 }
 
+func resolveLoopbackProcess(meta *C.Metadata) {
+	if meta == nil || meta.ProcessPath != "" || !tunnel.ShouldFindTcpProcess() {
+		return
+	}
+	if !meta.OriginDst.IsValid() || len(meta.SrcIP) == 0 || meta.SrcPort == 0 {
+		return
+	}
+	srcIP, ok := netip.AddrFromSlice(meta.SrcIP)
+	if !ok {
+		return
+	}
+	srcIP = srcIP.Unmap()
+	if !srcIP.IsLoopback() {
+		return
+	}
+	if path, err := P.FindProcessPath(meta.NetWork.String(), netip.AddrPortFrom(srcIP, uint16(meta.SrcPort)), meta.OriginDst); err == nil && path != "" {
+		meta.ProcessPath = path
+	}
+}
+
 func processTcp(t C.ConnContext) {
+	resolveLoopbackProcess(t.Metadata())
 	var wg sync.WaitGroup
 	wg.Add(1)
 	ct, err := conn.NewTcpConnContext(context.Background(), t.Conn(), t.Metadata(), &wg)

@@ -58,6 +58,57 @@ func (e *Engine) Match(value string, types []constants.RuleType) (Rule, error) {
 	return e.MatchWithProtocol(value, types, constants.RuleProtocolAny)
 }
 
+// MatchURL evaluates URL-PREFIX, URL-KEYWORD, and URL-REGEX rules in user order.
+// Never uses the domain/IP LRU cache because full URLs are high-cardinality.
+func (e *Engine) MatchURL(fullURL string) (Rule, error) {
+	if e == nil || fullURL == "" {
+		return nil, ErrNotFound
+	}
+	for _, parsed := range e.rules {
+		if !constants.IsUrlRuleType(parsed.Rule.Type()) {
+			continue
+		}
+		if parsed.Rule.Match(fullURL) {
+			return parsed.Rule, nil
+		}
+	}
+	return nil, ErrNotFound
+}
+
+// ExtractMITMTargets analyzes all active URL rules in the engine and returns:
+//   - targetedHosts: exact or "*.suffix" hosts referenced by URL rules (used by Targeted MITM)
+//   - protectedRejectHosts: hosts covered by explicit URL-* -> REJECT rules (protected from TLS auto-splice)
+//   - hasUnanchored: true if any URL rule has no anchored host (e.g. "URL-KEYWORD,/tracking")
+func (e *Engine) ExtractMITMTargets() (targetedHosts []string, protectedRejectHosts []string, hasUnanchored bool) {
+	if e == nil {
+		return nil, nil, false
+	}
+	seenTarget := make(map[string]struct{})
+	seenReject := make(map[string]struct{})
+	for _, parsed := range e.rules {
+		ur, ok := parsed.Rule.(*UrlRule)
+		if !ok {
+			continue
+		}
+		host, anchored := ur.TargetHost()
+		if !anchored {
+			hasUnanchored = true
+			continue
+		}
+		if _, dup := seenTarget[host]; !dup {
+			seenTarget[host] = struct{}{}
+			targetedHosts = append(targetedHosts, host)
+		}
+		if ur.GetPolicy() == constants.PolicyReject {
+			if _, dup := seenReject[host]; !dup {
+				seenReject[host] = struct{}{}
+				protectedRejectHosts = append(protectedRejectHosts, host)
+			}
+		}
+	}
+	return targetedHosts, protectedRejectHosts, hasUnanchored
+}
+
 func (e *Engine) AddCache(value string, rule Rule) {
 	e.cache.Add(value, rule)
 }

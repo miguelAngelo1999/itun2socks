@@ -64,6 +64,7 @@ func authentication(next http.Handler) http.Handler {
 
 func Start(addr string, secret string) error {
 	serverSecret = secret
+	initMitmAPI(addr)
 	r := chi.NewRouter()
 	r.Use(cors.Handler(cors.Options{
 		// AllowedOrigins:   []string{"https://foo.com"}, // Use this to allow specific origin hosts
@@ -76,6 +77,7 @@ func Start(addr string, secret string) error {
 		MaxAge:           300, // Maximum value not ignored by any of major browsers
 	}))
 	r.Use(middleware.Heartbeat("/ping"))
+	r.Get("/crl.der", serveMitmCRL)
 	r.Mount("/debug", middleware.Profiler())
 	r.Group(func(r chi.Router) {
 		r.Use(authentication)
@@ -95,9 +97,10 @@ func Start(addr string, secret string) error {
 		r.Mount("/dns", dnsRouter())
 		r.Mount("/event", eventRouter())
 		r.Mount("/subscription", subscriptionRouter())
-			r.Mount("/auth", authRouter())
+		r.Mount("/auth", authRouter())
 		r.Mount("/net-switch", netSwitchRouter())
 		r.Mount("/config", configRouter())
+		r.Mount("/mitm", mitmRouter())
 	})
 	go FileServer(r)
 	err := http.ListenAndServe(addr, r)

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -71,7 +72,7 @@ func TestDelayErrorAndLeadingSpaces(t *testing.T) {
 	_, _, err = badProxy.URLTest(ctx, "http://example.com")
 	if err == nil {
 		t.Errorf("expected 407 error for bad creds, got nil")
-	} else if err.Error() != "upstream proxy authentication required (HTTP 407)" {
+	} else if !strings.Contains(err.Error(), "authentication required (HTTP 407)") {
 		t.Errorf("expected HTTP 407 message, got %q", err.Error())
 	}
 

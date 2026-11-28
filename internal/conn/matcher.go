@@ -173,6 +173,12 @@ func resolveMetadata(metadata *C.Metadata) rule_engine.Rule {
 	ruleTag := formatMatchedRuleTag(rule)
 
 	if rule.GetPolicy() == constants.PolicyReject {
+		// Automatic QUIC-to-H2 fallback (built-in UDP/443 reject) is normal
+		// protocol downgrade, not a user-facing block event.
+		if metadata.NetWork == C.UDP && metadata.DstPort == 443 && rule.Type() == constants.RuleBuiltIn {
+			log.Debugln(log.FormatLog(logType, "%s%s → REJECT (QUIC downgrade to TCP/H2)"), target, procTag)
+			return rule
+		}
 		// Log locally rejected connections at warn level with [RULE_REJECT] so
 		// the UI can distinguish Lux rules from upstream proxy denials.
 		if ruleTag != "" {

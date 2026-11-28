@@ -59,6 +59,9 @@ const (
 	RuleDomainSuffix  RuleType = "DOMAIN-SUFFIX"
 	RuleProcess       RuleType = "PROCESS"
 	RuleDnsMap        RuleType = "DNS-MAP"
+	RuleUrlPrefix     RuleType = "URL-PREFIX"
+	RuleUrlKeyword    RuleType = "URL-KEYWORD"
+	RuleUrlRegex      RuleType = "URL-REGEX"
 	RuleBuiltIn       RuleType = "BUILT-IN"
 )
 
@@ -66,7 +69,13 @@ var (
 	IpRuleTypes      = []RuleType{RuleIpCidr}
 	DomainRuleTypes  = []RuleType{RuleDomain, RuleDomainSuffix, RuleDomainRegex, RuleDomainKeyword, RuleDnsMap}
 	ProcessRuleTypes = []RuleType{RuleProcess}
+	UrlRuleTypes     = []RuleType{RuleUrlPrefix, RuleUrlKeyword, RuleUrlRegex}
 )
+
+// IsUrlRuleType reports whether rt is a full-URL rule evaluated on HTTP/HTTPS requests.
+func IsUrlRuleType(rt RuleType) bool {
+	return rt == RuleUrlPrefix || rt == RuleUrlKeyword || rt == RuleUrlRegex
+}
 
 const DnsPort = "53"
 

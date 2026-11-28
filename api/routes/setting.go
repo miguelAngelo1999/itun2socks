@@ -9,6 +9,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/render"
 	configuration2 "github.com/igoogolx/itun2socks/internal/configuration"
+	"github.com/igoogolx/itun2socks/internal/executor"
 )
 
 func settingRouter() http.Handler {
@@ -59,6 +60,7 @@ func setSetting(w http.ResponseWriter, r *http.Request) {
 		render.JSON(w, r, NewError(err.Error()))
 		return
 	}
+	executor.ApplyRuntimeSettings(req)
 	render.NoContent(w, r)
 }
 

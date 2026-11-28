@@ -8,6 +8,7 @@ import (
 	"github.com/igoogolx/itun2socks/internal/cfg/distribution/rule_engine"
 	"github.com/igoogolx/itun2socks/internal/constants"
 	"github.com/igoogolx/itun2socks/internal/dns"
+	"github.com/igoogolx/itun2socks/internal/mitm"
 	"github.com/igoogolx/itun2socks/pkg/clash/adapter"
 	"github.com/igoogolx/itun2socks/pkg/clash/adapter/outbound"
 	C "github.com/igoogolx/itun2socks/pkg/clash/constant"
@@ -35,6 +36,26 @@ func RejectQuicMather(metadata *C.Metadata, prevRule rule_engine.Rule) (rule_eng
 		return rule_engine.BuiltInRejectRule, nil
 	}
 	return nil, fmt.Errorf("not quic")
+}
+
+// RejectMitmQuicMatcher automatically rejects UDP/443 (QUIC/HTTP3) ONLY for
+// hosts covered by active MITM inspection so browsers seamlessly fall back to
+// TCP/443 HTTP/2 where URL rules can be evaluated.
+func RejectMitmQuicMatcher(metadata *C.Metadata, prevRule rule_engine.Rule) (rule_engine.Rule, error) {
+	if metadata == nil || metadata.NetWork != C.UDP || metadata.DstPort != 443 {
+		return nil, fmt.Errorf("not quic")
+	}
+	host := metadata.Host
+	if host == "" && metadata.DstIP != nil {
+		if cached, ok := dns.GetCachedDnsItem(metadata.DstIP.String()); ok {
+			host = cached
+		}
+	}
+	if host != "" && mitm.DefaultEngine.ShouldBlockQuicForHost(host) {
+		log.Debugln("[MITM] rejecting QUIC UDP/443 for %s so browser falls back to HTTP/2", host)
+		return rule_engine.BuiltInRejectRule, nil
+	}
+	return nil, fmt.Errorf("not mitm quic")
 }
 
 func setProxyLocked(remoteProxy C.Proxy) {
