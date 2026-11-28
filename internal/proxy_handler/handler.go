@@ -26,9 +26,15 @@ func (uc ConnHandler) PrepareConnection(_ string, _ M.Socksaddr, _ M.Socksaddr, 
 	return nil, nil
 }
 
-func (uc ConnHandler) NewConnectionEx(ctx context.Context, netConn net.Conn, source M.Socksaddr, destination M.Socksaddr, _ network.CloseHandlerFunc) {
-	//TODO: IPV6
-	if source.Addr.Is6() {
+func (uc ConnHandler) NewConnectionEx(ctx context.Context, netConn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose network.CloseHandlerFunc) {
+	if source.Addr.Is6() || destination.Addr.Is6() {
+		log.Debugln(log.FormatLog(log.TunPrefix, "closing unsupported IPv6 TCP connection %v -> %v"), source, destination)
+		if netConn != nil {
+			_ = netConn.Close()
+		}
+		if onClose != nil {
+			onClose(nil)
+		}
 		return
 	}
 	local, err := net.ResolveTCPAddr("tcp", source.String())
@@ -51,9 +57,15 @@ func (uc ConnHandler) NewConnectionEx(ctx context.Context, netConn net.Conn, sou
 	wg.Wait()
 }
 
-func (uc ConnHandler) NewPacketConnectionEx(ctx context.Context, packetConn network.PacketConn, source M.Socksaddr, destination M.Socksaddr, _ network.CloseHandlerFunc) {
-	//TODO: IPV6
-	if source.Addr.Is6() {
+func (uc ConnHandler) NewPacketConnectionEx(ctx context.Context, packetConn network.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose network.CloseHandlerFunc) {
+	if source.Addr.Is6() || destination.Addr.Is6() {
+		log.Debugln(log.FormatLog(log.TunPrefix, "closing unsupported IPv6 UDP connection %v -> %v"), source, destination)
+		if packetConn != nil {
+			_ = packetConn.Close()
+		}
+		if onClose != nil {
+			onClose(nil)
+		}
 		return
 	}
 	local, err := net.ResolveUDPAddr("udp", source.String())

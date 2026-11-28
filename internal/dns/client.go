@@ -46,6 +46,12 @@ type Conn interface {
 	WriteTo([]byte, net.Addr) (int, error)
 }
 
+const dohCanaryDomain = "use-application-dns.net"
+
+func isDohCanaryDomain(domain string) bool {
+	return strings.EqualFold(strings.TrimRight(strings.TrimSpace(domain), "."), dohCanaryDomain)
+}
+
 func handleMsgWithEmptyAnswer(r *D.Msg) *D.Msg {
 	msg := &D.Msg{}
 	msg.Answer = []D.RR{}
@@ -54,6 +60,14 @@ func handleMsgWithEmptyAnswer(r *D.Msg) *D.Msg {
 	msg.Authoritative = true
 	msg.RecursionAvailable = true
 
+	return msg
+}
+
+func handleMsgWithNXDomain(r *D.Msg) *D.Msg {
+	msg := &D.Msg{}
+	msg.SetRcode(r, D.RcodeNameError)
+	msg.Authoritative = true
+	msg.RecursionAvailable = true
 	return msg
 }
 
@@ -128,6 +142,13 @@ func Handle(dnsMessage *D.Msg, metadata *constant.Metadata) (*D.Msg, error) {
 
 	if err != nil {
 		return nil, fmt.Errorf("invalid dns question, err: %v", err)
+	}
+
+	// Mozilla Firefox DoH canary domain: returning NXDOMAIN signals Firefox
+	// to disable bypass-DoH and keep DNS routed through Lux.
+	if isDohCanaryDomain(question) {
+		log.Debugln(log.FormatLog(log.DnsPrefix, "DoH canary domain %v (%v) -> NXDOMAIN"), question, D.TypeToString[qType])
+		return handleMsgWithNXDomain(dnsMessage), nil
 	}
 
 	switch qType {

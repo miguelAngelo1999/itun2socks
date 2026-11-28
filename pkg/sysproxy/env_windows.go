@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"unsafe"
 
@@ -186,7 +187,17 @@ func exportProxyCACerts() string {
 	return bundlePath
 }
 
-// setEnvProxyPlatform writes the proxy env vars (and NODE_EXTRA_CA_CERTS) into
+// caBundleEnvVars lists the CA bundle environment variables set to
+// proxy_ca_bundle.pem so Node/Electron, OpenSSL/Go, Python requests, and curl
+// all trust the OS root store (including corporate proxy CAs and Lux MITM CA).
+var caBundleEnvVars = []string{
+	"NODE_EXTRA_CA_CERTS",
+	"SSL_CERT_FILE",
+	"REQUESTS_CA_BUNDLE",
+	"CURL_CA_BUNDLE",
+}
+
+// setEnvProxyPlatform writes the proxy env vars (and CA bundle env vars) into
 // the persistent per-user environment (HKCU\Environment) and broadcasts the
 // change so CLI tools launched afterwards route through lux.
 func setEnvProxyPlatform(addr string) {
@@ -209,8 +220,12 @@ func setEnvProxyPlatform(addr string) {
 	_ = k.SetStringValue("no_proxy", "localhost,127.0.0.1,::1")
 
 	if bundlePath := exportProxyCACerts(); bundlePath != "" {
-		_ = k.SetStringValue("NODE_EXTRA_CA_CERTS", bundlePath)
-		log.Infoln("[sysproxy] NODE_EXTRA_CA_CERTS → %s", bundlePath)
+		for _, key := range caBundleEnvVars {
+			if err := k.SetStringValue(key, bundlePath); err != nil {
+				log.Debugln("[sysproxy] set %s: %v", key, err)
+			}
+		}
+		log.Infoln("[sysproxy] CA bundle env vars (%s) → %s", strings.Join(caBundleEnvVars, ", "), bundlePath)
 	}
 
 	broadcastEnvChange()
@@ -218,8 +233,9 @@ func setEnvProxyPlatform(addr string) {
 }
 
 // setNodeExtraCAPlatform exports all system-trusted CAs into the PEM bundle and
-// points NODE_EXTRA_CA_CERTS at it (persistent per-user env). Called on every
-// mode's connect so Node/Electron tools trust everything the OS trusts.
+// points CA bundle env vars (Node/Python/OpenSSL/curl) at it (persistent
+// per-user env). Called on every mode's connect so non-WinINET tools trust
+// everything the OS trusts.
 func setNodeExtraCAPlatform() {
 	bundlePath := exportProxyCACerts()
 	if bundlePath == "" {
@@ -231,20 +247,26 @@ func setNodeExtraCAPlatform() {
 		return
 	}
 	defer k.Close()
-	_ = k.SetStringValue("NODE_EXTRA_CA_CERTS", bundlePath)
+	for _, key := range caBundleEnvVars {
+		if err := k.SetStringValue(key, bundlePath); err != nil {
+			log.Debugln("[sysproxy] set %s: %v", key, err)
+		}
+	}
 	broadcastEnvChange()
-	log.Infoln("[sysproxy] NODE_EXTRA_CA_CERTS → %s", bundlePath)
+	log.Infoln("[sysproxy] CA bundle env vars (%s) → %s", strings.Join(caBundleEnvVars, ", "), bundlePath)
 }
 
-// clearNodeExtraCAPlatform removes NODE_EXTRA_CA_CERTS from the per-user env.
+// clearNodeExtraCAPlatform removes all CA bundle env vars from the per-user env.
 func clearNodeExtraCAPlatform() {
 	k, err := openUserKey(`Environment`, registry.SET_VALUE)
 	if err != nil {
 		return
 	}
 	defer k.Close()
-	if err := k.DeleteValue("NODE_EXTRA_CA_CERTS"); err != nil && err != registry.ErrNotExist {
-		log.Debugln("[sysproxy] delete NODE_EXTRA_CA_CERTS: %v", err)
+	for _, key := range caBundleEnvVars {
+		if err := k.DeleteValue(key); err != nil && err != registry.ErrNotExist {
+			log.Debugln("[sysproxy] delete %s: %v", key, err)
+		}
 	}
 	broadcastEnvChange()
 }
@@ -260,11 +282,9 @@ func clearEnvProxyPlatform() {
 	defer k.Close()
 
 	keys := append([]string{}, envProxyVars...)
-	keys = append(keys,
-		"NO_PROXY", "no_proxy",
-		"NODE_EXTRA_CA_CERTS",
-		"NODE_TLS_REJECT_UNAUTHORIZED", "NODE_OPTIONS",
-	)
+	keys = append(keys, "NO_PROXY", "no_proxy")
+	keys = append(keys, caBundleEnvVars...)
+	keys = append(keys, "NODE_TLS_REJECT_UNAUTHORIZED", "NODE_OPTIONS")
 	for _, key := range keys {
 		if err := k.DeleteValue(key); err != nil && err != registry.ErrNotExist {
 			log.Debugln("[sysproxy] delete %s: %v", key, err)
@@ -272,5 +292,5 @@ func clearEnvProxyPlatform() {
 	}
 
 	broadcastEnvChange()
-	log.Infoln("[sysproxy] cleared env proxy and Node CA vars")
+	log.Infoln("[sysproxy] cleared env proxy and CA trust vars")
 }

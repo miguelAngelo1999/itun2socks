@@ -10,6 +10,7 @@ import (
 
 	"github.com/igoogolx/itun2socks/internal/cfg/distribution/rule_engine"
 	"github.com/igoogolx/itun2socks/internal/constants"
+	"github.com/igoogolx/itun2socks/internal/luxwig"
 	C "github.com/igoogolx/itun2socks/pkg/clash/constant"
 	"github.com/igoogolx/itun2socks/pkg/log"
 	"golang.org/x/net/http2"
@@ -110,6 +111,21 @@ func (e *Engine) serveH2Request(
 	}
 
 	outReq := prepareUpstreamH2Request(req)
+	if luxwig.DefaultEngine.IsEnabled() {
+		procPath := ""
+		if meta != nil {
+			procPath = meta.ProcessPath
+		}
+		luxwig.DefaultEngine.ApplyTenantHeaders(outReq, procPath)
+		if verdict := luxwig.DefaultEngine.InspectRequest(outReq, procPath); verdict.Action == "block" {
+			displayURL := FormatURLForLog(cleanURL, e.redactQueryEnabled())
+			ruleDesc := formatLuxWigBlockDesc(verdict)
+			log.Warnln(log.FormatLog(log.TcpPrefix, "[DENY] [LUXWIG_DLP] [MITM] %s %s%s matched %s → BLOCK"),
+				req.Method, displayURL, formatProcTag(meta), ruleDesc)
+			WriteH2BlockResponse(w, ruleDesc, displayURL, req.Method)
+			return
+		}
+	}
 	resp, err := pool.get(policy).RoundTrip(outReq)
 	if err != nil {
 		displayURL := FormatURLForLog(cleanURL, e.redactQueryEnabled())
@@ -119,6 +135,21 @@ func (e *Engine) serveH2Request(
 		return
 	}
 	defer resp.Body.Close()
+
+	if luxwig.DefaultEngine.IsEnabled() {
+		procPath := ""
+		if meta != nil {
+			procPath = meta.ProcessPath
+		}
+		if verdict := luxwig.DefaultEngine.InspectResponse(outReq, resp, procPath); verdict.Action == "block" {
+			displayURL := FormatURLForLog(cleanURL, e.redactQueryEnabled())
+			ruleDesc := formatLuxWigBlockDesc(verdict)
+			log.Warnln(log.FormatLog(log.TcpPrefix, "[DENY] [LUXWIG_DLP] [MITM] %s %s%s response matched %s → BLOCK"),
+				req.Method, displayURL, formatProcTag(meta), ruleDesc)
+			WriteH2BlockResponse(w, ruleDesc, displayURL, req.Method)
+			return
+		}
+	}
 
 	e.logURLRequest(req.Method, cleanURL, meta, matchedRule, isURLRule, resp, "H2")
 

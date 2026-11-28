@@ -18,6 +18,7 @@ import (
 
 	"github.com/igoogolx/itun2socks/internal/cfg/distribution/rule_engine"
 	"github.com/igoogolx/itun2socks/internal/constants"
+	"github.com/igoogolx/itun2socks/internal/luxwig"
 	C "github.com/igoogolx/itun2socks/pkg/clash/constant"
 	"github.com/igoogolx/itun2socks/pkg/log"
 )
@@ -78,10 +79,19 @@ type Engine struct {
 	rootCAsFunc            func() *x509.CertPool
 	checkCATrustedFunc     func(cert *x509.Certificate) bool
 	wsFrameHook            WSFrameHook
+	wsHookIsLuxWig         bool
 }
 
 // DefaultEngine is the process-wide MITM engine used by Lux's tunnel and API.
 var DefaultEngine = NewEngine(constants.Path.HomeDir())
+
+func init() {
+	luxwig.DefaultEngine.OnStateChange(func(enabled bool) {
+		if DefaultEngine != nil {
+			DefaultEngine.syncLuxWigWSFrameHook(enabled)
+		}
+	})
+}
 
 // NewEngine constructs an Engine storing CA files in caDir.
 func NewEngine(caDir string) *Engine {
@@ -139,6 +149,7 @@ func (e *Engine) SetCATrustedChecker(fn func(cert *x509.Certificate) bool) {
 func (e *Engine) SetWSFrameHook(hook WSFrameHook) {
 	e.mu.Lock()
 	e.wsFrameHook = hook
+	e.wsHookIsLuxWig = false
 	e.mu.Unlock()
 }
 
@@ -146,6 +157,83 @@ func (e *Engine) getWSFrameHook() WSFrameHook {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.wsFrameHook
+}
+
+// HasWSFrameHook reports whether a WebSocket frame inspection hook is currently registered.
+func (e *Engine) HasWSFrameHook() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.wsFrameHook != nil
+}
+
+func (e *Engine) syncLuxWigWSFrameHook(enabled bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if enabled {
+		if e.wsFrameHook == nil {
+			e.wsFrameHook = defaultLuxWigWSFrameHook
+			e.wsHookIsLuxWig = true
+		}
+		return
+	}
+	if e.wsHookIsLuxWig {
+		e.wsFrameHook = nil
+		e.wsHookIsLuxWig = false
+	}
+}
+
+func defaultLuxWigWSFrameHook(url, host, dir string, payload []byte) WSFrameVerdict {
+	v := luxwig.DefaultEngine.InspectWSFrame(url, host, dir, payload, "")
+	return WSFrameVerdict{
+		Block:            v.Block,
+		Reason:           v.Reason,
+		SyntheticReply:   v.SyntheticReply,
+		RewrittenPayload: v.RewrittenPayload,
+	}
+}
+
+// getWSFrameHookForMeta returns the active WSFrameHook, preserving the zero-copy
+// nil fast path whenever no custom hook is set and LuxWig is disabled.
+func (e *Engine) getWSFrameHookForMeta(meta *C.Metadata) WSFrameHook {
+	e.mu.RLock()
+	h := e.wsFrameHook
+	isLuxWig := e.wsHookIsLuxWig
+	e.mu.RUnlock()
+	if h != nil && !isLuxWig {
+		return h
+	}
+	if !luxwig.DefaultEngine.IsEnabled() {
+		return nil
+	}
+	procPath := ""
+	if meta != nil {
+		procPath = meta.ProcessPath
+	}
+	return func(url, host, dir string, payload []byte) WSFrameVerdict {
+		v := luxwig.DefaultEngine.InspectWSFrame(url, host, dir, payload, procPath)
+		return WSFrameVerdict{
+			Block:            v.Block,
+			Reason:           v.Reason,
+			SyntheticReply:   v.SyntheticReply,
+			RewrittenPayload: v.RewrittenPayload,
+		}
+	}
+}
+
+func formatLuxWigBlockDesc(v luxwig.DLPVerdict) string {
+	if msg := strings.TrimSpace(v.Message); msg != "" {
+		if v.RuleID != "" {
+			return fmt.Sprintf("LuxWig DLP [%s]: %s", v.RuleID, msg)
+		}
+		return "LuxWig DLP: " + msg
+	}
+	if v.RuleID != "" {
+		if v.Detail != "" {
+			return fmt.Sprintf("LuxWig DLP [%s]: %s", v.RuleID, v.Detail)
+		}
+		return fmt.Sprintf("LuxWig DLP [%s]", v.RuleID)
+	}
+	return "LuxWig DLP Policy"
 }
 
 // RefreshCATrust checks the OS trust store for Lux's current MITM CA and updates
@@ -311,6 +399,15 @@ func (e *Engine) ShouldInterceptHost(host, port string, initialPolicy constants.
 	if targeted {
 		return true
 	}
+	if luxwig.DefaultEngine.IsEnabled() {
+		explicit, wildcard := luxwig.DefaultEngine.HostMatchMode(h)
+		if explicit {
+			return true
+		}
+		if wildcard && !IsBuiltinBypassed(h) {
+			return true
+		}
+	}
 	if scope == "broad" {
 		if IsBuiltinBypassed(h) {
 			return false
@@ -330,6 +427,9 @@ func (e *Engine) shouldPeekUnknownIP(port string, initialPolicy constants.Policy
 	if port != "443" && port != "8443" {
 		return false
 	}
+	if luxwig.DefaultEngine.IsEnabled() && luxwig.DefaultEngine.HasActiveRules() {
+		return true
+	}
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.cfg.Scope == "broad" || len(e.targetedExact) > 0 || len(e.targetedWildcards) > 0
@@ -340,6 +440,9 @@ func (e *Engine) shouldPeekUnknownIP(port string, initialPolicy constants.Policy
 func (e *Engine) ShouldInspectPlainHTTP(host string, initialPolicy constants.Policy) bool {
 	if e == nil || initialPolicy == constants.PolicyReject {
 		return false
+	}
+	if luxwig.DefaultEngine.IsEnabled() && luxwig.DefaultEngine.ShouldInspectHost(host) {
+		return true
 	}
 	e.mu.RLock()
 	hasAny := e.hasAnyURLRules

@@ -10,10 +10,12 @@
   body{margin:0;font-family:"Segoe UI",Tahoma,Arial,sans-serif;background:var(--bg);color:var(--text);font-size:14px;line-height:1.45}
   .wrap{max-width:960px;margin:0 auto;padding:18px 16px 40px}
   .header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px}
-  .brand{display:flex;align-items:center;gap:10px}
+  .brand{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
   .brand h1{margin:0;font-size:20px;font-weight:700}
   .badge{display:inline-block;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:600;background:#1e3a5f;color:#7dd3fc}
   .badge.ok{background:#14532d;color:#86efac}
+  .badge.warn{background:#78350f;color:#fde68a}
+  .badge.err{background:#7f1d1d;color:#fecaca}
   .badge.off{background:#334155;color:#cbd5e1}
   .banner{background:#1c2a3a;border:1px solid #2b4c6f;border-left:4px solid var(--warn);border-radius:8px;padding:10px 14px;margin-bottom:14px;font-size:13px}
   .banner ul{margin:6px 0 0 18px;padding:0}
@@ -43,6 +45,7 @@
   .stat .k{font-size:11px;color:var(--muted);text-transform:uppercase}
   .stat .v{font-size:16px;font-weight:700;margin-top:2px}
   .form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin-top:10px}
+  a.portal-link{color:var(--accent);text-decoration:underline}
 </style>
 </head>
 <body>
@@ -50,62 +53,79 @@
   <div class="header">
     <div class="brand">
       <h1>Lux</h1>
-      <span id="statusBadge" class="badge off">Disconnected</span>
-      <span id="osBadge" class="badge">Detecting OS...</span>
+      <span id="statusBadge" class="badge off" data-i18n="status_disconnected">Disconnected</span>
+      <span id="osBadge" class="badge" data-i18n="os_detecting">Detecting OS...</span>
     </div>
     <div class="row">
-      <label class="muted">Mode:</label>
-      <select id="modeSelect" onchange="changeMode()">
-        <option value="system">System Proxy (Recommended)</option>
-        <option value="mixed">Mixed (TUN + System)</option>
+      <label class="muted" for="langSelect" data-i18n="lbl_lang">Language:</label>
+      <select id="langSelect" aria-label="Language" onchange="changeLang(this.value)">
+        <option value="en">EN</option>
+        <option value="pt-BR">PT-BR</option>
+        <option value="es">ES</option>
+        <option value="it">IT</option>
+        <option value="zh">ZH</option>
       </select>
-      <button id="toggleBtn" class="ok" onclick="toggleProxy()">Connect</button>
+      <label class="muted" for="modeSelect" data-i18n="lbl_mode">Mode:</label>
+      <select id="modeSelect" onchange="changeMode()">
+        <option value="system" data-i18n="mode_system">System Proxy (Recommended)</option>
+        <option value="mixed" data-i18n="mode_mixed">Mixed (TUN + System)</option>
+      </select>
+      <button id="toggleBtn" class="ok" onclick="toggleProxy()" data-i18n="btn_connect">Connect</button>
     </div>
   </div>
 
   <div id="compatBanner" class="banner" style="display:none">
-    <strong>Legacy Compatibility Mode Active</strong>
+    <strong data-i18n="compat_banner_title">Legacy Compatibility Mode Active</strong>
     <ul id="compatList"></ul>
   </div>
 
   <div class="card">
     <div class="row between">
       <div class="stat-grid">
-        <div class="stat"><div class="k">Active Proxy</div><div class="v" id="curProxyName">—</div></div>
-        <div class="stat"><div class="k">Mode</div><div class="v" id="curMode">—</div></div>
-        <div class="stat"><div class="k">Version</div><div class="v" id="coreVersion">—</div></div>
-        <div class="stat"><div class="k">Connections</div><div class="v" id="connCount">0</div></div>
+        <div class="stat"><div class="k" data-i18n="stat_active_proxy">Active Proxy</div><div class="v" id="curProxyName">—</div></div>
+        <div class="stat"><div class="k" data-i18n="stat_mode">Mode</div><div class="v" id="curMode">—</div></div>
+        <div class="stat"><div class="k" data-i18n="stat_version">Version</div><div class="v" id="coreVersion">—</div></div>
+        <div class="stat"><div class="k" data-i18n="stat_conns">Connections</div><div class="v" id="connCount">0</div></div>
       </div>
       <div class="row">
-        <button class="sec" onclick="refreshAll()">Refresh</button>
+        <button class="sec" onclick="refreshAll()" data-i18n="btn_refresh">Refresh</button>
       </div>
     </div>
   </div>
 
   <div class="tabs">
-    <button class="tab active" onclick="showTab('proxies',this)">Proxies</button>
-    <button class="tab" onclick="showTab('rules',this)">Rules</button>
-    <button class="tab" onclick="showTab('mitm',this)">MITM &amp; Privacy</button>
-    <button class="tab" onclick="showTab('conns',this)">Connections</button>
+    <button class="tab active" onclick="showTab('proxies',this)" data-i18n="tab_proxies">Proxies</button>
+    <button class="tab" onclick="showTab('autoswitch',this)" data-i18n="tab_autoswitch">Auto-Switch</button>
+    <button class="tab" onclick="showTab('rules',this)" data-i18n="tab_rules">Rules</button>
+    <button class="tab" onclick="showTab('mitm',this)" data-i18n="tab_mitm">MITM &amp; Privacy</button>
+    <button class="tab" onclick="showTab('conns',this)" data-i18n="tab_conns">Connections</button>
   </div>
 
   <div id="tab-proxies" class="panel active">
     <div class="card">
       <div class="row between" style="margin-bottom:10px">
-        <strong>Configured Proxies</strong>
+        <strong data-i18n="proxies_title">Configured Proxies</strong>
         <div class="row">
-          <button class="sec" onclick="detectProxies()">Auto-Detect Proxy</button>
-          <button class="sec" onclick="trustSelectedCA()">Trust Upstream CA</button>
+          <button class="sec" onclick="detectProxies()" data-i18n="btn_detect_proxy">Auto-Detect Proxy</button>
+          <button class="sec" onclick="trustSelectedCA()" data-i18n="btn_trust_ca">Trust Upstream CA</button>
         </div>
       </div>
       <table>
-        <thead><tr><th>Name</th><th>Type</th><th>Server</th><th>Delay</th><th>Actions</th></tr></thead>
-        <tbody id="proxyBody"><tr><td colspan="5" class="muted">Loading...</td></tr></tbody>
+        <thead>
+          <tr>
+            <th data-i18n="th_name">Name</th>
+            <th data-i18n="th_type">Type</th>
+            <th data-i18n="th_server">Server</th>
+            <th data-i18n="th_delay">Delay</th>
+            <th data-i18n="th_actions">Actions</th>
+          </tr>
+        </thead>
+        <tbody id="proxyBody"><tr><td colspan="5" class="muted" data-i18n="loading">Loading...</td></tr></tbody>
       </table>
     </div>
 
     <div class="card">
-      <strong>Add Proxy</strong>
+      <strong data-i18n="add_proxy_title">Add Proxy</strong>
       <div class="form-grid">
         <input id="pName" placeholder="Name (e.g. Office Proxy)">
         <select id="pType"><option value="http">HTTP</option><option value="socks5">SOCKS5</option></select>
@@ -114,15 +134,40 @@
         <input id="pUser" placeholder="Username (optional)">
         <input id="pPass" type="password" placeholder="Password (optional)">
       </div>
-      <div style="margin-top:10px"><button onclick="addProxy()">Save Proxy</button></div>
+      <div style="margin-top:10px"><button onclick="addProxy()" data-i18n="btn_save_proxy">Save Proxy</button></div>
+    </div>
+  </div>
+
+  <div id="tab-autoswitch" class="panel">
+    <div class="card">
+      <div class="row between" style="margin-bottom:8px">
+        <strong data-i18n="as_title">Auto-Switch (Home / Office)</strong>
+        <span id="asStateBadge" class="badge off" data-i18n="as_state_idle">Idle</span>
+      </div>
+      <p class="muted" data-i18n="as_desc">Automatically switches between your corporate proxy at the office and direct internet at home, with captive portal assistance.</p>
+      <div class="row" style="margin:12px 0">
+        <label><input type="checkbox" id="chkAutoSwitch" onchange="saveAutoSwitch()"> <span data-i18n="as_enable_label">Enable Auto-Switch</span></label>
+        <label><input type="checkbox" id="chkStayConnected" onchange="saveAutoSwitch()"> <span data-i18n="as_stay_connected_label">Stay Connected (Backup Failover)</span></label>
+      </div>
+      <div class="row" style="margin-bottom:14px">
+        <button id="btnProbeSwitch" onclick="triggerAutoSwitch()" data-i18n="btn_probe_now">Probe / Switch Now</button>
+        <button class="sec" onclick="loadAutoSwitch()" data-i18n="btn_refresh">Refresh</button>
+      </div>
+      <div class="stat-grid">
+        <div class="stat"><div class="k" data-i18n="as_stat_state">State</div><div class="v" id="asState">—</div></div>
+        <div class="stat"><div class="k" data-i18n="as_stat_active">Active Network</div><div class="v" id="asActiveNet">—</div></div>
+        <div class="stat"><div class="k" data-i18n="as_stat_preferred">Preferred Proxy</div><div class="v" id="asPreferred">—</div></div>
+        <div class="stat" style="flex:1;min-width:200px"><div class="k" data-i18n="as_stat_reason">Last Reason</div><div class="v" id="asLastReason" style="font-size:13px;font-weight:600">—</div></div>
+      </div>
+      <div id="asExtraInfo" class="muted" style="margin-top:10px;display:none"></div>
     </div>
   </div>
 
   <div id="tab-rules" class="panel">
     <div class="card">
       <div class="row between" style="margin-bottom:10px">
-        <strong>Custom Rules</strong>
-        <span class="muted">Supports DOMAIN-SUFFIX, PROCESS-NAME, URL-PREFIX, URL-KEYWORD, URL-REGEX</span>
+        <strong data-i18n="rules_title">Custom Rules</strong>
+        <span class="muted">DOMAIN-SUFFIX, PROCESS-NAME, URL-PREFIX, URL-KEYWORD, URL-REGEX</span>
       </div>
       <div class="row" style="margin-bottom:12px">
         <select id="rType">
@@ -139,28 +184,28 @@
           <option value="PROXY">PROXY</option>
           <option value="REJECT">REJECT</option>
         </select>
-        <button onclick="addRule()">Add Rule</button>
+        <button onclick="addRule()" data-i18n="btn_add_rule">Add Rule</button>
       </div>
       <table>
-        <thead><tr><th>Rule</th><th>Action</th></tr></thead>
-        <tbody id="rulesBody"><tr><td colspan="2" class="muted">Loading...</td></tr></tbody>
+        <thead><tr><th data-i18n="th_rule">Rule</th><th data-i18n="th_action">Action</th></tr></thead>
+        <tbody id="rulesBody"><tr><td colspan="2" class="muted" data-i18n="loading">Loading...</td></tr></tbody>
       </table>
     </div>
   </div>
 
   <div id="tab-mitm" class="panel">
     <div class="card">
-      <strong>HTTPS Inspection (MITM) &amp; App Identity Headers</strong>
-      <p class="muted">Inspect HTTPS URL rules locally and forward app identity headers (<code>X-Lux-App*</code>) to compatible upstream proxies on CONNECT.</p>
+      <strong data-i18n="mitm_title">HTTPS Inspection (MITM) &amp; App Identity Headers</strong>
+      <p class="muted" data-i18n="mitm_desc">Inspect HTTPS URL rules locally and forward app identity headers (X-Lux-App*) to compatible upstream proxies on CONNECT.</p>
       <div class="row" style="margin:10px 0">
-        <label><input type="checkbox" id="chkMitm" onchange="saveMitm()"> Enable HTTPS MITM Inspection</label>
-        <label><input type="checkbox" id="chkAutoSplice" onchange="saveMitm()"> Auto-Splice pinned apps</label>
-        <label><input type="checkbox" id="chkAppId" onchange="saveAppId()"> Send X-Lux-App* headers on CONNECT</label>
+        <label><input type="checkbox" id="chkMitm" onchange="saveMitm()"> <span data-i18n="mitm_enable">Enable HTTPS MITM Inspection</span></label>
+        <label><input type="checkbox" id="chkAutoSplice" onchange="saveMitm()"> <span data-i18n="mitm_autosplice">Auto-Splice pinned apps</span></label>
+        <label><input type="checkbox" id="chkAppId" onchange="saveAppId()"> <span data-i18n="mitm_appid">Send X-Lux-App* headers on CONNECT</span></label>
       </div>
       <div class="row" style="margin-top:10px">
-        <span id="caStatus" class="badge off">CA Status: Unknown</span>
-        <button class="sec" onclick="installMitmCA()">Install Lux Root CA</button>
-        <button class="sec" onclick="uninstallMitmCA()">Remove Lux Root CA</button>
+        <span id="caStatus" class="badge off" data-i18n="ca_unknown">CA Status: Unknown</span>
+        <button class="sec" onclick="installMitmCA()" data-i18n="btn_install_ca">Install Lux Root CA</button>
+        <button class="sec" onclick="uninstallMitmCA()" data-i18n="btn_remove_ca">Remove Lux Root CA</button>
       </div>
     </div>
   </div>
@@ -168,12 +213,19 @@
   <div id="tab-conns" class="panel">
     <div class="card">
       <div class="row between" style="margin-bottom:10px">
-        <strong>Active Connections</strong>
-        <button class="danger" onclick="closeAllConns()">Close All</button>
+        <strong data-i18n="conns_title">Active Connections</strong>
+        <button class="danger" onclick="closeAllConns()" data-i18n="btn_close_all">Close All</button>
       </div>
       <table>
-        <thead><tr><th>Destination</th><th>Process</th><th>Rule / Chain</th><th>Data</th></tr></thead>
-        <tbody id="connBody"><tr><td colspan="4" class="muted">No active connections</td></tr></tbody>
+        <thead>
+          <tr>
+            <th data-i18n="th_dest">Destination</th>
+            <th data-i18n="th_process">Process</th>
+            <th data-i18n="th_rule_chain">Rule / Chain</th>
+            <th data-i18n="th_data">Data</th>
+          </tr>
+        </thead>
+        <tbody id="connBody"><tr><td colspan="4" class="muted" data-i18n="no_conns">No active connections</td></tr></tbody>
       </table>
     </div>
   </div>
@@ -181,7 +233,504 @@
 <div id="toast" class="toast"></div>
 
 <script>
-var state = { started: false, setting: null, proxies: [], selectedId: '', compat: null };
+var LANG_STORAGE_KEY = 'lux_legacy_lang';
+
+var I18N = {
+  'en': {
+    title: 'Lux — Legacy Control Panel',
+    lbl_lang: 'Language:',
+    lbl_mode: 'Mode:',
+    mode_system: 'System Proxy (Recommended)',
+    mode_mixed: 'Mixed (TUN + System)',
+    status_connected: 'Connected',
+    status_disconnected: 'Disconnected',
+    btn_connect: 'Connect',
+    btn_disconnect: 'Disconnect',
+    os_detecting: 'Detecting OS...',
+    os_legacy_suffix: ' (Legacy Mode)',
+    compat_banner_title: 'Legacy Compatibility Mode Active',
+    stat_active_proxy: 'Active Proxy',
+    stat_mode: 'Mode',
+    stat_version: 'Version',
+    stat_conns: 'Connections',
+    btn_refresh: 'Refresh',
+    tab_proxies: 'Proxies',
+    tab_autoswitch: 'Auto-Switch',
+    tab_rules: 'Rules',
+    tab_mitm: 'MITM & Privacy',
+    tab_conns: 'Connections',
+    proxies_title: 'Configured Proxies',
+    btn_detect_proxy: 'Auto-Detect Proxy',
+    btn_trust_ca: 'Trust Upstream CA',
+    th_name: 'Name',
+    th_type: 'Type',
+    th_server: 'Server',
+    th_delay: 'Delay',
+    th_actions: 'Actions',
+    add_proxy_title: 'Add Proxy',
+    btn_save_proxy: 'Save Proxy',
+    btn_select: 'Select',
+    btn_test: 'Test',
+    btn_delete: 'Delete',
+    badge_active: 'Active',
+    val_none: 'None',
+    val_failed: 'Failed',
+    loading: 'Loading...',
+    no_proxies: 'No proxies configured yet. Use Auto-Detect or Add Proxy below.',
+    as_title: 'Auto-Switch (Home / Office)',
+    as_desc: 'Automatically switches between your corporate proxy at the office and direct internet at home, with captive portal assistance.',
+    as_enable_label: 'Enable Auto-Switch',
+    as_stay_connected_label: 'Stay Connected (Backup Failover)',
+    btn_probe_now: 'Probe / Switch Now',
+    as_stat_state: 'State',
+    as_stat_active: 'Active Network',
+    as_stat_preferred: 'Preferred Proxy',
+    as_stat_reason: 'Last Reason',
+    as_state_idle: 'Idle',
+    as_state_probing: 'Probing...',
+    as_state_corporate: 'Corporate Proxy',
+    as_state_failover: 'Failover Backup',
+    as_state_direct: 'Direct Internet',
+    as_state_captive_portal: 'Captive Portal',
+    as_state_no_internet: 'No Internet',
+    as_net_direct: 'Direct (No Proxy)',
+    as_toast_updated: 'Auto-Switch settings updated',
+    as_toast_probing: 'Probing network and proxies...',
+    as_portal_open: 'Open captive portal sign-in page',
+    as_last_switched: 'Last switched:',
+    rules_title: 'Custom Rules',
+    btn_add_rule: 'Add Rule',
+    th_rule: 'Rule',
+    th_action: 'Action',
+    btn_remove: 'Remove',
+    no_rules: 'No custom rules configured',
+    mitm_title: 'HTTPS Inspection (MITM) & App Identity Headers',
+    mitm_desc: 'Inspect HTTPS URL rules locally and forward app identity headers (X-Lux-App*) to compatible upstream proxies on CONNECT.',
+    mitm_enable: 'Enable HTTPS MITM Inspection',
+    mitm_autosplice: 'Auto-Splice pinned apps',
+    mitm_appid: 'Send X-Lux-App* headers on CONNECT',
+    btn_install_ca: 'Install Lux Root CA',
+    btn_remove_ca: 'Remove Lux Root CA',
+    ca_trusted: 'Lux MITM CA: Trusted',
+    ca_not_installed: 'Lux MITM CA: Not Installed',
+    ca_unknown: 'CA Status: Unknown',
+    conns_title: 'Active Connections',
+    btn_close_all: 'Close All',
+    th_dest: 'Destination',
+    th_process: 'Process',
+    th_rule_chain: 'Rule / Chain',
+    th_data: 'Data',
+    no_conns: 'No active connections'
+  },
+  'pt-BR': {
+    title: 'Lux — Painel de Controle Legado',
+    lbl_lang: 'Idioma:',
+    lbl_mode: 'Modo:',
+    mode_system: 'Proxy do Sistema (Recomendado)',
+    mode_mixed: 'Misto (TUN + Sistema)',
+    status_connected: 'Conectado',
+    status_disconnected: 'Desconectado',
+    btn_connect: 'Conectar',
+    btn_disconnect: 'Desconectar',
+    os_detecting: 'Detectando SO...',
+    os_legacy_suffix: ' (Modo Legado)',
+    compat_banner_title: 'Modo de Compatibilidade Legado Ativo',
+    stat_active_proxy: 'Proxy Ativo',
+    stat_mode: 'Modo',
+    stat_version: 'Versão',
+    stat_conns: 'Conexões',
+    btn_refresh: 'Atualizar',
+    tab_proxies: 'Proxies',
+    tab_autoswitch: 'Troca Automática',
+    tab_rules: 'Regras',
+    tab_mitm: 'MITM e Privacidade',
+    tab_conns: 'Conexões',
+    proxies_title: 'Proxies Configurados',
+    btn_detect_proxy: 'Detectar Proxy',
+    btn_trust_ca: 'Confiar na CA Upstream',
+    th_name: 'Nome',
+    th_type: 'Tipo',
+    th_server: 'Servidor',
+    th_delay: 'Latência',
+    th_actions: 'Ações',
+    add_proxy_title: 'Adicionar Proxy',
+    btn_save_proxy: 'Salvar Proxy',
+    btn_select: 'Selecionar',
+    btn_test: 'Testar',
+    btn_delete: 'Excluir',
+    badge_active: 'Ativo',
+    val_none: 'Nenhum',
+    val_failed: 'Falhou',
+    loading: 'Carregando...',
+    no_proxies: 'Nenhum proxy configurado. Use Detectar Proxy ou Adicionar Proxy abaixo.',
+    as_title: 'Troca Automática (Casa / Escritório)',
+    as_desc: 'Alterna automaticamente entre seu proxy corporativo no escritório e internet direta em casa, com suporte a portal cativo.',
+    as_enable_label: 'Ativar Troca Automática',
+    as_stay_connected_label: 'Manter Conectado (Backup Automático)',
+    btn_probe_now: 'Testar / Alternar Agora',
+    as_stat_state: 'Estado',
+    as_stat_active: 'Rede Ativa',
+    as_stat_preferred: 'Proxy Preferido',
+    as_stat_reason: 'Último Motivo',
+    as_state_idle: 'Inativo',
+    as_state_probing: 'Testando...',
+    as_state_corporate: 'Proxy Corporativo',
+    as_state_failover: 'Backup Ativo',
+    as_state_direct: 'Internet Direta',
+    as_state_captive_portal: 'Portal Cativo',
+    as_state_no_internet: 'Sem Internet',
+    as_net_direct: 'Direta (Sem Proxy)',
+    as_toast_updated: 'Configuração de Troca Automática atualizada',
+    as_toast_probing: 'Verificando rede e proxies...',
+    as_portal_open: 'Abrir página de login do portal cativo',
+    as_last_switched: 'Última troca:',
+    rules_title: 'Regras Personalizadas',
+    btn_add_rule: 'Adicionar Regra',
+    th_rule: 'Regra',
+    th_action: 'Ação',
+    btn_remove: 'Remover',
+    no_rules: 'Nenhuma regra personalizada configurada',
+    mitm_title: 'Inspeção HTTPS (MITM) e Cabeçalhos de Identidade',
+    mitm_desc: 'Inspecione regras de URL HTTPS localmente e envie cabeçalhos de identidade do app (X-Lux-App*) para proxies upstream compatíveis.',
+    mitm_enable: 'Ativar Inspeção HTTPS MITM',
+    mitm_autosplice: 'Auto-Splice em apps com pinning',
+    mitm_appid: 'Enviar cabeçalhos X-Lux-App* no CONNECT',
+    btn_install_ca: 'Instalar CA Raiz Lux',
+    btn_remove_ca: 'Remover CA Raiz Lux',
+    ca_trusted: 'CA MITM Lux: Confiável',
+    ca_not_installed: 'CA MITM Lux: Não Instalada',
+    ca_unknown: 'Status da CA: Desconhecido',
+    conns_title: 'Conexões Ativas',
+    btn_close_all: 'Fechar Todas',
+    th_dest: 'Destino',
+    th_process: 'Processo',
+    th_rule_chain: 'Regra / Cadeia',
+    th_data: 'Dados',
+    no_conns: 'Nenhuma conexão ativa'
+  },
+  'es': {
+    title: 'Lux — Panel de Control Heredado',
+    lbl_lang: 'Idioma:',
+    lbl_mode: 'Modo:',
+    mode_system: 'Proxy del Sistema (Recomendado)',
+    mode_mixed: 'Mixto (TUN + Sistema)',
+    status_connected: 'Conectado',
+    status_disconnected: 'Desconectado',
+    btn_connect: 'Conectar',
+    btn_disconnect: 'Desconectar',
+    os_detecting: 'Detectando SO...',
+    os_legacy_suffix: ' (Modo Heredado)',
+    compat_banner_title: 'Modo de Compatibilidad Heredado Activo',
+    stat_active_proxy: 'Proxy Activo',
+    stat_mode: 'Modo',
+    stat_version: 'Versión',
+    stat_conns: 'Conexiones',
+    btn_refresh: 'Actualizar',
+    tab_proxies: 'Proxies',
+    tab_autoswitch: 'Cambio Automático',
+    tab_rules: 'Reglas',
+    tab_mitm: 'MITM y Privacidad',
+    tab_conns: 'Conexiones',
+    proxies_title: 'Proxies Configurados',
+    btn_detect_proxy: 'Detectar Proxy',
+    btn_trust_ca: 'Confiar en CA Upstream',
+    th_name: 'Nombre',
+    th_type: 'Tipo',
+    th_server: 'Servidor',
+    th_delay: 'Latencia',
+    th_actions: 'Acciones',
+    add_proxy_title: 'Añadir Proxy',
+    btn_save_proxy: 'Guardar Proxy',
+    btn_select: 'Seleccionar',
+    btn_test: 'Probar',
+    btn_delete: 'Eliminar',
+    badge_active: 'Activo',
+    val_none: 'Ninguno',
+    val_failed: 'Error',
+    loading: 'Cargando...',
+    no_proxies: 'No hay proxies configurados. Usa Detectar Proxy o Añadir Proxy abajo.',
+    as_title: 'Cambio Automático (Casa / Oficina)',
+    as_desc: 'Cambia automáticamente entre el proxy corporativo en la oficina e internet directo en casa, con asistencia de portal cautivo.',
+    as_enable_label: 'Activar Cambio Automático',
+    as_stay_connected_label: 'Mantener Conectado (Respaldo Automático)',
+    btn_probe_now: 'Probar / Cambiar Ahora',
+    as_stat_state: 'Estado',
+    as_stat_active: 'Red Activa',
+    as_stat_preferred: 'Proxy Preferido',
+    as_stat_reason: 'Último Motivo',
+    as_state_idle: 'Inactivo',
+    as_state_probing: 'Probando...',
+    as_state_corporate: 'Proxy Corporativo',
+    as_state_failover: 'Respaldo Activo',
+    as_state_direct: 'Internet Directo',
+    as_state_captive_portal: 'Portal Cautivo',
+    as_state_no_internet: 'Sin Internet',
+    as_net_direct: 'Directo (Sin Proxy)',
+    as_toast_updated: 'Configuración de Cambio Automático actualizada',
+    as_toast_probing: 'Comprobando red y proxies...',
+    as_portal_open: 'Abrir página de inicio del portal cautivo',
+    as_last_switched: 'Último cambio:',
+    rules_title: 'Reglas Personalizadas',
+    btn_add_rule: 'Añadir Regla',
+    th_rule: 'Regla',
+    th_action: 'Acción',
+    btn_remove: 'Quitar',
+    no_rules: 'No hay reglas personalizadas configuradas',
+    mitm_title: 'Inspección HTTPS (MITM) y Cabeceras de Identidad',
+    mitm_desc: 'Inspecciona reglas de URL HTTPS localmente y reenvía cabeceras de identidad (X-Lux-App*) a proxies upstream compatibles.',
+    mitm_enable: 'Activar Inspección HTTPS MITM',
+    mitm_autosplice: 'Auto-Splice para apps con pinning',
+    mitm_appid: 'Enviar cabeceras X-Lux-App* en CONNECT',
+    btn_install_ca: 'Instalar CA Raíz Lux',
+    btn_remove_ca: 'Quitar CA Raíz Lux',
+    ca_trusted: 'CA MITM Lux: Confiable',
+    ca_not_installed: 'CA MITM Lux: No Instalada',
+    ca_unknown: 'Estado de CA: Desconocido',
+    conns_title: 'Conexiones Activas',
+    btn_close_all: 'Cerrar Todas',
+    th_dest: 'Destino',
+    th_process: 'Proceso',
+    th_rule_chain: 'Regla / Cadena',
+    th_data: 'Datos',
+    no_conns: 'No hay conexiones activas'
+  },
+  'it': {
+    title: 'Lux — Pannello di Controllo Legacy',
+    lbl_lang: 'Lingua:',
+    lbl_mode: 'Modalità:',
+    mode_system: 'Proxy di Sistema (Consigliato)',
+    mode_mixed: 'Misto (TUN + Sistema)',
+    status_connected: 'Connesso',
+    status_disconnected: 'Disconnesso',
+    btn_connect: 'Connetti',
+    btn_disconnect: 'Disconnetti',
+    os_detecting: 'Rilevamento SO...',
+    os_legacy_suffix: ' (Modalità Legacy)',
+    compat_banner_title: 'Modalità Compatibilità Legacy Attiva',
+    stat_active_proxy: 'Proxy Attivo',
+    stat_mode: 'Modalità',
+    stat_version: 'Versione',
+    stat_conns: 'Connessioni',
+    btn_refresh: 'Aggiorna',
+    tab_proxies: 'Proxy',
+    tab_autoswitch: 'Cambio Automatico',
+    tab_rules: 'Regole',
+    tab_mitm: 'MITM e Privacy',
+    tab_conns: 'Connessioni',
+    proxies_title: 'Proxy Configurati',
+    btn_detect_proxy: 'Rileva Proxy',
+    btn_trust_ca: 'Autorizza CA Upstream',
+    th_name: 'Nome',
+    th_type: 'Tipo',
+    th_server: 'Server',
+    th_delay: 'Latenza',
+    th_actions: 'Azioni',
+    add_proxy_title: 'Aggiungi Proxy',
+    btn_save_proxy: 'Salva Proxy',
+    btn_select: 'Seleziona',
+    btn_test: 'Testa',
+    btn_delete: 'Elimina',
+    badge_active: 'Attivo',
+    val_none: 'Nessuno',
+    val_failed: 'Fallito',
+    loading: 'Caricamento...',
+    no_proxies: 'Nessun proxy configurato. Usa Rileva Proxy o Aggiungi Proxy qui sotto.',
+    as_title: 'Cambio Automatico (Casa / Ufficio)',
+    as_desc: 'Passa automaticamente dal proxy aziendale in ufficio alla connessione diretta a casa, con supporto captive portal.',
+    as_enable_label: 'Attiva Cambio Automatico',
+    as_stay_connected_label: 'Resta Connesso (Failover di Backup)',
+    btn_probe_now: 'Verifica / Cambia Ora',
+    as_stat_state: 'Stato',
+    as_stat_active: 'Rete Attiva',
+    as_stat_preferred: 'Proxy Preferito',
+    as_stat_reason: 'Ultimo Motivo',
+    as_state_idle: 'Inattivo',
+    as_state_probing: 'Verifica...',
+    as_state_corporate: 'Proxy Aziendale',
+    as_state_failover: 'Backup Attivo',
+    as_state_direct: 'Internet Diretto',
+    as_state_captive_portal: 'Portale Captive',
+    as_state_no_internet: 'Nessuna Connessione',
+    as_net_direct: 'Diretto (Senza Proxy)',
+    as_toast_updated: 'Impostazioni Cambio Automatico aggiornate',
+    as_toast_probing: 'Verifica rete e proxy in corso...',
+    as_portal_open: 'Apri pagina di accesso captive portal',
+    as_last_switched: 'Ultimo cambio:',
+    rules_title: 'Regole Personalizzate',
+    btn_add_rule: 'Aggiungi Regola',
+    th_rule: 'Regola',
+    th_action: 'Azione',
+    btn_remove: 'Rimuovi',
+    no_rules: 'Nessuna regola personalizzata configurata',
+    mitm_title: 'Ispezione HTTPS (MITM) e Intestazioni App',
+    mitm_desc: 'Ispeziona localmente le regole URL HTTPS e inoltra le intestazioni identità app (X-Lux-App*) ai proxy upstream compatibili.',
+    mitm_enable: 'Attiva Ispezione HTTPS MITM',
+    mitm_autosplice: 'Auto-Splice app con pinning',
+    mitm_appid: 'Invia intestazioni X-Lux-App* su CONNECT',
+    btn_install_ca: 'Installa CA Root Lux',
+    btn_remove_ca: 'Rimuovi CA Root Lux',
+    ca_trusted: 'CA MITM Lux: Attendibile',
+    ca_not_installed: 'CA MITM Lux: Non Installata',
+    ca_unknown: 'Stato CA: Sconosciuto',
+    conns_title: 'Connessioni Attive',
+    btn_close_all: 'Chiudi Tutte',
+    th_dest: 'Destinazione',
+    th_process: 'Processo',
+    th_rule_chain: 'Regola / Catena',
+    th_data: 'Dati',
+    no_conns: 'Nessuna connessione attiva'
+  },
+  'zh': {
+    title: 'Lux — 经典控制面板',
+    lbl_lang: '语言:',
+    lbl_mode: '模式:',
+    mode_system: '系统代理（推荐）',
+    mode_mixed: '混合模式（TUN + 系统）',
+    status_connected: '已连接',
+    status_disconnected: '未连接',
+    btn_connect: '连接',
+    btn_disconnect: '断开',
+    os_detecting: '正在检测系统...',
+    os_legacy_suffix: '（兼容模式）',
+    compat_banner_title: '旧系统兼容模式已启用',
+    stat_active_proxy: '当前代理',
+    stat_mode: '模式',
+    stat_version: '版本',
+    stat_conns: '连接数',
+    btn_refresh: '刷新',
+    tab_proxies: '代理',
+    tab_autoswitch: '自动切换',
+    tab_rules: '规则',
+    tab_mitm: 'MITM 与隐私',
+    tab_conns: '连接',
+    proxies_title: '已配置的代理',
+    btn_detect_proxy: '自动检测代理',
+    btn_trust_ca: '信任上游 CA',
+    th_name: '名称',
+    th_type: '类型',
+    th_server: '服务器',
+    th_delay: '延迟',
+    th_actions: '操作',
+    add_proxy_title: '添加代理',
+    btn_save_proxy: '保存代理',
+    btn_select: '选择',
+    btn_test: '测试',
+    btn_delete: '删除',
+    badge_active: '当前',
+    val_none: '无',
+    val_failed: '失败',
+    loading: '加载中...',
+    no_proxies: '尚未配置代理。请点击上方自动检测或在下方添加代理。',
+    as_title: '自动切换（家庭 / 办公）',
+    as_desc: '在办公室自动使用企业代理，在家自动切换为直连网络，并支持认证门户辅助。',
+    as_enable_label: '启用自动切换',
+    as_stay_connected_label: '保持连接（备用故障转移）',
+    btn_probe_now: '立即探测 / 切换',
+    as_stat_state: '状态',
+    as_stat_active: '当前网络',
+    as_stat_preferred: '首选代理',
+    as_stat_reason: '最近原因',
+    as_state_idle: '空闲',
+    as_state_probing: '探测中...',
+    as_state_corporate: '企业代理',
+    as_state_failover: '备用故障转移',
+    as_state_direct: '直连网络',
+    as_state_captive_portal: '认证门户',
+    as_state_no_internet: '无网络',
+    as_net_direct: '直连（无代理）',
+    as_toast_updated: '自动切换设置已更新',
+    as_toast_probing: '正在探测网络和代理...',
+    as_portal_open: '打开认证门户登录页面',
+    as_last_switched: '上次切换:',
+    rules_title: '自定义规则',
+    btn_add_rule: '添加规则',
+    th_rule: '规则',
+    th_action: '操作',
+    btn_remove: '移除',
+    no_rules: '暂无自定义规则',
+    mitm_title: 'HTTPS 检测（MITM）与应用身份头',
+    mitm_desc: '本地检测 HTTPS URL 规则，并在 CONNECT 时向兼容的上游代理发送应用身份头（X-Lux-App*）。',
+    mitm_enable: '启用 HTTPS MITM 检测',
+    mitm_autosplice: '自动直通证书固定应用',
+    mitm_appid: '在 CONNECT 时发送 X-Lux-App* 头',
+    btn_install_ca: '安装 Lux 根证书',
+    btn_remove_ca: '移除 Lux 根证书',
+    ca_trusted: 'Lux MITM 证书：已信任',
+    ca_not_installed: 'Lux MITM 证书：未安装',
+    ca_unknown: '证书状态：未知',
+    conns_title: '活动连接',
+    btn_close_all: '全部关闭',
+    th_dest: '目标',
+    th_process: '进程',
+    th_rule_chain: '规则 / 链路',
+    th_data: '流量',
+    no_conns: '暂无活动连接'
+  }
+};
+
+var state = {
+  lang: 'en',
+  started: false,
+  setting: null,
+  proxies: [],
+  selectedId: '',
+  compat: null,
+  mitm: null,
+  netSwitch: null
+};
+
+function normalizeLang(code) {
+  if (!code) return 'en';
+  var low = String(code).toLowerCase();
+  if (low === 'pt-br' || low.indexOf('pt') === 0) return 'pt-BR';
+  if (low.indexOf('es') === 0) return 'es';
+  if (low.indexOf('it') === 0) return 'it';
+  if (low.indexOf('zh') === 0) return 'zh';
+  return 'en';
+}
+
+function loadSavedLang() {
+  var saved = '';
+  try {
+    saved = window.localStorage.getItem(LANG_STORAGE_KEY) || '';
+  } catch (e) {}
+  if (saved && I18N[saved]) return saved;
+  var navLang = (navigator && (navigator.language || navigator.userLanguage)) || 'en';
+  return normalizeLang(navLang);
+}
+
+function t(key) {
+  var dict = I18N[state.lang] || I18N['en'];
+  if (dict && dict[key] !== undefined) return dict[key];
+  return (I18N['en'] && I18N['en'][key]) || key;
+}
+
+function applyTranslations() {
+  document.title = t('title');
+  document.documentElement.lang = state.lang;
+  var sel = document.getElementById('langSelect');
+  if (sel && sel.value !== state.lang) sel.value = state.lang;
+  var nodes = document.querySelectorAll('[data-i18n]');
+  for (var i = 0; i < nodes.length; i++) {
+    var k = nodes[i].getAttribute('data-i18n');
+    if (k) nodes[i].textContent = t(k);
+  }
+  renderStatus();
+  renderCompatBadge();
+  renderProxiesTable();
+  renderAutoSwitch();
+  renderMitmStatus();
+}
+
+function changeLang(code) {
+  var next = normalizeLang(code);
+  if (!I18N[next]) next = 'en';
+  state.lang = next;
+  try {
+    window.localStorage.setItem(LANG_STORAGE_KEY, next);
+  } catch (e) {}
+  applyTranslations();
+}
 
 function toast(msg) {
   var el = document.getElementById('toast');
@@ -215,9 +764,10 @@ function showTab(id, btn) {
   var panels = document.querySelectorAll('.panel');
   for (var i = 0; i < panels.length; i++) panels[i].className = 'panel';
   var tabs = document.querySelectorAll('.tab');
-  for (var i = 0; i < tabs.length; i++) tabs[i].className = 'tab';
+  for (var j = 0; j < tabs.length; j++) tabs[j].className = 'tab';
   document.getElementById('tab-' + id).className = 'panel active';
   btn.className = 'tab active';
+  if (id === 'autoswitch') loadAutoSwitch();
   if (id === 'conns') loadConns();
   if (id === 'rules') loadRules();
   if (id === 'mitm') loadMitm();
@@ -234,12 +784,22 @@ function renderStatus() {
   var b = document.getElementById('statusBadge');
   var btn = document.getElementById('toggleBtn');
   if (state.started) {
-    b.textContent = 'Connected'; b.className = 'badge ok';
-    btn.textContent = 'Disconnect'; btn.className = 'danger';
+    b.textContent = t('status_connected'); b.className = 'badge ok';
+    btn.textContent = t('btn_disconnect'); btn.className = 'danger';
   } else {
-    b.textContent = 'Disconnected'; b.className = 'badge off';
-    btn.textContent = 'Connect'; btn.className = 'ok';
+    b.textContent = t('status_disconnected'); b.className = 'badge off';
+    btn.textContent = t('btn_connect'); btn.className = 'ok';
   }
+}
+
+function renderCompatBadge() {
+  var c = state.compat;
+  var badge = document.getElementById('osBadge');
+  if (!c) {
+    badge.textContent = t('os_detecting');
+    return;
+  }
+  badge.textContent = (c.osName || c.goos || '') + (c.isLegacy ? t('os_legacy_suffix') : '');
 }
 
 function loadVersionAndCompat() {
@@ -248,8 +808,8 @@ function loadVersionAndCompat() {
     document.getElementById('coreVersion').textContent = v.version || '—';
     var c = v.compat;
     state.compat = c;
+    renderCompatBadge();
     if (c) {
-      document.getElementById('osBadge').textContent = (c.osName || c.goos) + (c.isLegacy ? ' (Legacy Mode)' : '');
       var reasons = c.adaptationReasons || [];
       if (c.isLegacy || reasons.length > 0) {
         var ul = document.getElementById('compatList');
@@ -283,36 +843,153 @@ function loadStatusAndSetting() {
   });
 }
 
+function renderProxiesTable() {
+  var tb = document.getElementById('proxyBody');
+  if (!tb) return;
+  tb.innerHTML = '';
+  var curName = t('val_none');
+  if (state.proxies.length === 0) {
+    tb.innerHTML = '<tr><td colspan="5" class="muted">' + esc(t('no_proxies')) + '</td></tr>';
+  }
+  for (var i = 0; i < state.proxies.length; i++) {
+    var p = state.proxies[i];
+    var sel = p.id === state.selectedId;
+    if (sel) curName = p.name || p.server || p.id;
+    var tr = document.createElement('tr');
+    if (sel) tr.className = 'selected';
+    var delayTxt = (p.delay > 0) ? (p.delay + ' ms') : (p.delay === -1 ? t('val_failed') : '—');
+    tr.innerHTML =
+      '<td>' + esc(p.name || 'Unnamed') + (sel ? ' <span class="badge ok">' + esc(t('badge_active')) + '</span>' : '') + '</td>' +
+      '<td>' + esc(p.type || 'http') + '</td>' +
+      '<td>' + esc((p.server || '') + (p.port ? ':' + p.port : (p.pacUrl ? ' (PAC)' : ''))) + '</td>' +
+      '<td>' + esc(delayTxt) + '</td>' +
+      '<td class="row">' +
+        (sel ? '' : '<button class="sec" onclick="selectProxy(\'' + escAttr(p.id) + '\')">' + esc(t('btn_select')) + '</button>') +
+        '<button class="sec" onclick="testDelay(\'' + escAttr(p.id) + '\')">' + esc(t('btn_test')) + '</button>' +
+        '<button class="danger" onclick="deleteProxy(\'' + escAttr(p.id) + '\')">' + esc(t('btn_delete')) + '</button>' +
+      '</td>';
+    tb.appendChild(tr);
+  }
+  document.getElementById('curProxyName').textContent = curName;
+}
+
 function loadProxies() {
   return api('GET', '/proxies').then(function(d) {
     state.proxies = (d && d.proxies) || [];
     state.selectedId = (d && d.selectedId) || '';
-    var tb = document.getElementById('proxyBody');
-    tb.innerHTML = '';
-    var curName = 'None';
-    if (state.proxies.length === 0) {
-      tb.innerHTML = '<tr><td colspan="5" class="muted">No proxies configured yet. Use Auto-Detect or Add Proxy below.</td></tr>';
-    }
-    for (var i = 0; i < state.proxies.length; i++) {
-      var p = state.proxies[i];
-      var sel = p.id === state.selectedId;
-      if (sel) curName = p.name || p.server || p.id;
-      var tr = document.createElement('tr');
-      if (sel) tr.className = 'selected';
-      var delayTxt = (p.delay > 0) ? (p.delay + ' ms') : (p.delay === -1 ? 'Failed' : '—');
-      tr.innerHTML =
-        '<td>' + esc(p.name || 'Unnamed') + (sel ? ' <span class="badge ok">Active</span>' : '') + '</td>' +
-        '<td>' + esc(p.type || 'http') + '</td>' +
-        '<td>' + esc((p.server || '') + (p.port ? ':' + p.port : (p.pacUrl ? ' (PAC)' : ''))) + '</td>' +
-        '<td>' + esc(delayTxt) + '</td>' +
-        '<td class="row">' +
-          (sel ? '' : '<button class="sec" onclick="selectProxy(\'' + escAttr(p.id) + '\')">Select</button>') +
-          '<button class="sec" onclick="testDelay(\'' + escAttr(p.id) + '\')">Test</button>' +
-          '<button class="danger" onclick="deleteProxy(\'' + escAttr(p.id) + '\')">Delete</button>' +
-        '</td>';
-      tb.appendChild(tr);
-    }
-    document.getElementById('curProxyName').textContent = curName;
+    renderProxiesTable();
+  });
+}
+
+function formatSwitchState(stName, probing) {
+  if (probing) return { label: t('as_state_probing'), cls: 'badge' };
+  if (stName === 'corporate') return { label: t('as_state_corporate'), cls: 'badge ok' };
+  if (stName === 'failover') return { label: t('as_state_failover'), cls: 'badge warn' };
+  if (stName === 'direct') return { label: t('as_state_direct'), cls: 'badge ok' };
+  if (stName === 'captive_portal') return { label: t('as_state_captive_portal'), cls: 'badge warn' };
+  if (stName === 'no_internet') return { label: t('as_state_no_internet'), cls: 'badge err' };
+  if (stName === 'probing') return { label: t('as_state_probing'), cls: 'badge' };
+  return { label: t('as_state_idle'), cls: 'badge off' };
+}
+
+function isSafeHttpLink(u) {
+  if (!u) return false;
+  var s = String(u).trim().toLowerCase();
+  return s.indexOf('http://') === 0 || s.indexOf('https://') === 0;
+}
+
+function isNonZeroTime(ts) {
+  return !!ts && String(ts).indexOf('0001-01-01') !== 0;
+}
+
+function renderAutoSwitch() {
+  var st = state.netSwitch;
+  var badge = document.getElementById('asStateBadge');
+  var elState = document.getElementById('asState');
+  var elActive = document.getElementById('asActiveNet');
+  var elPref = document.getElementById('asPreferred');
+  var elReason = document.getElementById('asLastReason');
+  var elExtra = document.getElementById('asExtraInfo');
+  if (!st) {
+    badge.textContent = t('as_state_idle');
+    badge.className = 'badge off';
+    return;
+  }
+  document.getElementById('chkAutoSwitch').checked = !!st.enabled;
+  document.getElementById('chkStayConnected').checked = !!st.stayConnected;
+
+  var info = formatSwitchState(st.state, !!st.probing);
+  badge.textContent = info.label;
+  badge.className = info.cls;
+  elState.textContent = info.label;
+
+  var activeText = '—';
+  if (st.state === 'direct' || st.activeProxyId === 'direct') {
+    activeText = t('as_net_direct');
+  } else if (st.activeProxyName) {
+    activeText = st.activeProxyName;
+  } else if (st.activeProxyId) {
+    activeText = st.activeProxyId;
+  }
+  elActive.textContent = activeText;
+  elPref.textContent = st.preferredProxyName || st.preferredProxyId || '—';
+  elReason.textContent = st.lastReason || st.failoverReason || '—';
+
+  var extraParts = [];
+  if (isNonZeroTime(st.lastSwitchedAt)) {
+    var dt = new Date(st.lastSwitchedAt);
+    extraParts.push(esc(t('as_last_switched')) + ' ' + esc(isNaN(dt.getTime()) ? st.lastSwitchedAt : dt.toLocaleString()));
+  }
+  if (st.failoverReason && st.failoverReason !== st.lastReason) {
+    extraParts.push(esc(st.failoverReason));
+  }
+  if (isSafeHttpLink(st.captivePortalUrl)) {
+    extraParts.push('<a class="portal-link" href="' + escAttr(st.captivePortalUrl) + '" target="_blank" rel="noopener">' + esc(t('as_portal_open')) + '</a>');
+  }
+  if (extraParts.length > 0) {
+    elExtra.innerHTML = extraParts.join(' &middot; ');
+    elExtra.style.display = 'block';
+  } else {
+    elExtra.style.display = 'none';
+  }
+}
+
+function loadAutoSwitch() {
+  return api('GET', '/net-switch/status').then(function(st) {
+    if (!st) return;
+    state.netSwitch = st;
+    renderAutoSwitch();
+  }).catch(function(){});
+}
+
+function saveAutoSwitch() {
+  var payload = {
+    enabled: document.getElementById('chkAutoSwitch').checked,
+    stayConnected: document.getElementById('chkStayConnected').checked
+  };
+  api('POST', '/net-switch/config', payload).then(function() {
+    toast(t('as_toast_updated'));
+    return loadAutoSwitch();
+  }).catch(function(e) {
+    toast('Error: ' + e.message);
+    loadAutoSwitch();
+  });
+}
+
+function triggerAutoSwitch() {
+  var btn = document.getElementById('btnProbeSwitch');
+  btn.disabled = true;
+  toast(t('as_toast_probing'));
+  api('POST', '/net-switch/trigger', { reason: 'manual' }).then(function() {
+    loadAutoSwitch();
+    setTimeout(function() {
+      loadAutoSwitch();
+      loadProxies();
+    }, 1500);
+  }).catch(function(e) {
+    toast('Error: ' + e.message);
+  }).then(function() {
+    btn.disabled = false;
   });
 }
 
@@ -324,7 +1001,7 @@ function toggleProxy() {
   btn.disabled = true;
   var p = state.started ? api('POST', '/manager/stop') : api('POST', '/manager/start');
   p.then(function() {
-    toast(state.started ? 'Disconnected' : 'Connected');
+    toast(state.started ? t('status_disconnected') : t('status_connected'));
     return refreshAll();
   }).catch(function(e) {
     toast('Error: ' + e.message);
@@ -418,24 +1095,24 @@ function loadRules() {
     tb.innerHTML = '';
     var items = (d && (d.rules || d.payload)) || [];
     if (items.length === 0) {
-      tb.innerHTML = '<tr><td colspan="2" class="muted">No custom rules configured</td></tr>';
+      tb.innerHTML = '<tr><td colspan="2" class="muted">' + esc(t('no_rules')) + '</td></tr>';
       return;
     }
     for (var i = 0; i < items.length; i++) {
       var r = typeof items[i] === 'string' ? items[i] : (items[i].raw || JSON.stringify(items[i]));
       var tr = document.createElement('tr');
-      tr.innerHTML = '<td><code>' + esc(r) + '</code></td><td><button class="danger" onclick="delRule(\'' + escAttr(r) + '\')">Remove</button></td>';
+      tr.innerHTML = '<td><code>' + esc(r) + '</code></td><td><button class="danger" onclick="delRule(\'' + escAttr(r) + '\')">' + esc(t('btn_remove')) + '</button></td>';
       tb.appendChild(tr);
     }
   }).catch(function(){});
 }
 
 function addRule() {
-  var t = document.getElementById('rType').value;
+  var tVal = document.getElementById('rType').value;
   var p = document.getElementById('rPayload').value.trim();
   var pol = document.getElementById('rPolicy').value;
   if (!p) { toast('Enter a domain, process, or URL'); return; }
-  var raw = t + ',' + p + ',' + pol;
+  var raw = tVal + ',' + p + ',' + pol;
   api('PUT', '/rules/customized', { rules: [raw] }).then(function() {
     document.getElementById('rPayload').value = '';
     toast('Rule added: ' + raw);
@@ -450,14 +1127,25 @@ function delRule(raw) {
   }).catch(function(e){ toast('Remove failed: ' + e.message); });
 }
 
+function renderMitmStatus() {
+  var m = state.mitm;
+  var b = document.getElementById('caStatus');
+  if (!m) {
+    b.textContent = t('ca_unknown');
+    b.className = 'badge off';
+    return;
+  }
+  document.getElementById('chkMitm').checked = !!m.enabled;
+  document.getElementById('chkAutoSplice').checked = m.autoSplice !== false;
+  if (m.caTrusted) { b.textContent = t('ca_trusted'); b.className = 'badge ok'; }
+  else { b.textContent = t('ca_not_installed'); b.className = 'badge off'; }
+}
+
 function loadMitm() {
   api('GET', '/mitm/status').then(function(m) {
     if (!m) return;
-    document.getElementById('chkMitm').checked = !!m.enabled;
-    document.getElementById('chkAutoSplice').checked = m.autoSplice !== false;
-    var b = document.getElementById('caStatus');
-    if (m.caTrusted) { b.textContent = 'Lux MITM CA: Trusted'; b.className = 'badge ok'; }
-    else { b.textContent = 'Lux MITM CA: Not Installed'; b.className = 'badge off'; }
+    state.mitm = m;
+    renderMitmStatus();
   }).catch(function(){});
 }
 
@@ -494,7 +1182,7 @@ function loadConns() {
     var tb = document.getElementById('connBody');
     tb.innerHTML = '';
     if (list.length === 0) {
-      tb.innerHTML = '<tr><td colspan="4" class="muted">No active connections</td></tr>';
+      tb.innerHTML = '<tr><td colspan="4" class="muted">' + esc(t('no_conns')) + '</td></tr>';
       return;
     }
     for (var i = 0; i < Math.min(list.length, 100); i++) {
@@ -521,12 +1209,15 @@ function refreshAll() {
   return loadVersionAndCompat()
     .then(loadStatusAndSetting)
     .then(loadProxies)
+    .then(loadAutoSwitch)
     .then(loadConns)
     .catch(function(e){ toast('Refresh error: ' + e.message); });
 }
 
+state.lang = loadSavedLang();
+applyTranslations();
 refreshAll();
-setInterval(function(){ loadStatusAndSetting().then(loadConns).catch(function(){}); }, 5000);
+setInterval(function(){ loadStatusAndSetting().then(loadAutoSwitch).then(loadConns).catch(function(){}); }, 5000);
 </script>
 </body>
 </html>

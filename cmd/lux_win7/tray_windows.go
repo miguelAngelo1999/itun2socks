@@ -5,7 +5,10 @@ package main
 import (
 	_ "embed"
 	"encoding/binary"
+	"fmt"
 	"runtime"
+	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 
@@ -70,11 +73,13 @@ const (
 	tpmRightButton = 0x0002
 	tpmBottomAlign = 0x0020
 
-	menuIDStatus    = 1001
-	menuIDDashboard = 1002
-	menuIDToggle    = 1003
-	menuIDStartup   = 1004
-	menuIDQuit      = 1005
+	menuIDStatus         = 1001
+	menuIDDashboard      = 1002
+	menuIDToggle         = 1003
+	menuIDStartup        = 1004
+	menuIDQuit           = 1005
+	menuIDUpdateDownload = 1006
+	menuIDCheckUpdate    = 1007
 
 	timerIDStatus = 1
 )
@@ -128,6 +133,7 @@ type notifyIconDataW struct {
 
 var (
 	globalCtrl    *appController
+	globalTrayMu  sync.Mutex
 	globalTrayNID notifyIconDataW
 	globalIcon    uintptr
 )
@@ -191,12 +197,35 @@ func setTrayTooltip(tip string) {
 	if err != nil {
 		return
 	}
+	globalTrayMu.Lock()
+	defer globalTrayMu.Unlock()
+	if globalTrayNID.hWnd == 0 {
+		return
+	}
 	for i := range globalTrayNID.szTip {
 		globalTrayNID.szTip[i] = 0
 	}
 	copy(globalTrayNID.szTip[:len(globalTrayNID.szTip)-1], u16)
 	globalTrayNID.uFlags = nifTip
 	_, _, _ = procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&globalTrayNID)))
+}
+
+func updateTrayTooltip(ctrl *appController) {
+	if ctrl == nil {
+		return
+	}
+	connected := ctrl.isConnected()
+	upd := ctrl.getAvailableUpdate()
+	switch {
+	case connected && upd != nil && upd.Version != "":
+		setTrayTooltip(fmt.Sprintf("Lux — Connected (Update v%s)", strings.TrimPrefix(upd.Version, "v")))
+	case connected:
+		setTrayTooltip("Lux — Connected (Legacy Windows)")
+	case upd != nil && upd.Version != "":
+		setTrayTooltip(fmt.Sprintf("Lux — Disconnected (Update v%s)", strings.TrimPrefix(upd.Version, "v")))
+	default:
+		setTrayTooltip("Lux — Disconnected (Legacy Windows)")
+	}
 }
 
 func runTrayLoop(ctrl *appController) {
@@ -281,6 +310,13 @@ func showTrayMenu(hwnd uintptr) {
 
 	appendMenuItem(hMenu, mfString|mfGrayed, menuIDStatus, statusText)
 	appendMenuItem(hMenu, mfSeparator, 0, "")
+	if globalCtrl != nil {
+		if upd := globalCtrl.getAvailableUpdate(); upd != nil && upd.Version != "" {
+			label := fmt.Sprintf("Update Available (v%s) — Download", strings.TrimPrefix(upd.Version, "v"))
+			appendMenuItem(hMenu, mfString, menuIDUpdateDownload, label)
+			appendMenuItem(hMenu, mfSeparator, 0, "")
+		}
+	}
 	appendMenuItem(hMenu, mfString, menuIDDashboard, "Open Dashboard")
 	appendMenuItem(hMenu, mfString, menuIDToggle, toggleText)
 	appendMenuItem(hMenu, mfSeparator, 0, "")
@@ -290,6 +326,11 @@ func showTrayMenu(hwnd uintptr) {
 		startFlags |= mfChecked
 	}
 	appendMenuItem(hMenu, startFlags, menuIDStartup, "Start with Windows")
+	if globalCtrl != nil && globalCtrl.isCheckingUpdate() {
+		appendMenuItem(hMenu, mfString|mfGrayed, menuIDCheckUpdate, "Checking for Updates...")
+	} else {
+		appendMenuItem(hMenu, mfString, menuIDCheckUpdate, "Check for Updates")
+	}
 	appendMenuItem(hMenu, mfSeparator, 0, "")
 	appendMenuItem(hMenu, mfString, menuIDQuit, "Quit Lux")
 
@@ -341,12 +382,16 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			if globalCtrl != nil {
 				go func() {
 					globalCtrl.toggleConnect()
-					if globalCtrl.isConnected() {
-						setTrayTooltip("Lux — Connected (Legacy Windows)")
-					} else {
-						setTrayTooltip("Lux — Disconnected (Legacy Windows)")
-					}
+					updateTrayTooltip(globalCtrl)
 				}()
+			}
+		case menuIDUpdateDownload:
+			if globalCtrl != nil {
+				go globalCtrl.openUpdateDownload()
+			}
+		case menuIDCheckUpdate:
+			if globalCtrl != nil {
+				go globalCtrl.checkForUpdates(true)
 			}
 		case menuIDStartup:
 			toggleAutoStart()
@@ -358,11 +403,8 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	case wmTimer:
 		if wParam == timerIDStatus && globalCtrl != nil {
 			go func() {
-				if globalCtrl.refreshConnected() {
-					setTrayTooltip("Lux — Connected (Legacy Windows)")
-				} else {
-					setTrayTooltip("Lux — Disconnected (Legacy Windows)")
-				}
+				globalCtrl.refreshConnected()
+				updateTrayTooltip(globalCtrl)
 			}()
 		}
 		return 0

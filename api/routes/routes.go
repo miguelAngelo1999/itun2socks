@@ -89,9 +89,11 @@ func Start(addr string, secret string) error {
 	r.Get("/crl.der", serveMitmCRL)
 	r.Get("/legacy", serveLegacyDashboard)
 	r.Get("/legacy/", serveLegacyDashboard)
-	r.Mount("/debug", middleware.Profiler())
 	r.Group(func(r chi.Router) {
 		r.Use(authentication)
+		if os.Getenv("LUX_ENABLE_PPROF") == "1" {
+			r.Mount("/debug", middleware.Profiler())
+		}
 		r.Mount("/traffic", trafficRouter())
 		r.Mount("/proxies", proxyRouter())
 		r.Mount("/rules", ruleRouter())
@@ -112,6 +114,7 @@ func Start(addr string, secret string) error {
 		r.Mount("/net-switch", netSwitchRouter())
 		r.Mount("/config", configRouter())
 		r.Mount("/mitm", mitmRouter())
+		r.Mount("/luxwig", luxwigRouter())
 	})
 	go FileServer(r)
 	err := http.ListenAndServe(addr, r)

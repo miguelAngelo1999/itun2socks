@@ -162,6 +162,11 @@ func installMitmCA(w http.ResponseWriter, r *http.Request) {
 	if manager.GetIsStarted() {
 		sysproxy.ExportCACertsAndSetEnv()
 	}
+	if updated, err := sysproxy.EnsureFirefoxEnterpriseRoots(); err != nil {
+		log.Warnln("[MITM] Firefox Enterprise Roots note: %v", err)
+	} else if len(updated) > 0 {
+		log.Infoln("[MITM] enabled Firefox Enterprise Roots: %v", updated)
+	}
 	mitm.DefaultEngine.SetCATrusted(true)
 	log.Infoln("[MITM] installed per-device Lux MITM Root CA into system trust store (%s)", cert.Subject.CommonName)
 	render.JSON(w, r, mitm.DefaultEngine.Status(true))
@@ -220,6 +225,11 @@ func regenerateMitmCA(w http.ResponseWriter, r *http.Request) {
 		AddExtraRoot(pemBytes)
 		if manager.GetIsStarted() {
 			sysproxy.ExportCACertsAndSetEnv()
+		}
+		if updated, err := sysproxy.EnsureFirefoxEnterpriseRoots(); err != nil {
+			log.Warnln("[MITM] Firefox Enterprise Roots note: %v", err)
+		} else if len(updated) > 0 {
+			log.Infoln("[MITM] enabled Firefox Enterprise Roots: %v", updated)
 		}
 		mitm.DefaultEngine.SetCATrusted(true)
 	} else {

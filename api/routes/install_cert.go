@@ -123,10 +123,18 @@ func installCert(w http.ResponseWriter, r *http.Request) {
 		log.Infoln("[install-cert] macOS trust settings written, output: %s", string(out))
 	}
 
-	// Refresh the Node/Electron CA bundle right away so apps launched from now
+	// Refresh the CA bundle env vars right away so apps launched from now
 	// on trust the new CA, without waiting for the next connect toggle.
 	if manager.GetIsStarted() {
 		sysproxy.ExportCACertsAndSetEnv()
+	}
+
+	// Best-effort: configure Firefox to trust OS enterprise roots so Firefox
+	// accepts the installed CA without manual certificate import.
+	if updated, err := sysproxy.EnsureFirefoxEnterpriseRoots(); err != nil {
+		log.Warnln("[install-cert] Firefox Enterprise Roots note: %v", err)
+	} else if len(updated) > 0 {
+		log.Infoln("[install-cert] enabled Firefox Enterprise Roots: %v", updated)
 	}
 
 	// Add to in-memory extra roots so subsequent checks immediately trust this cert

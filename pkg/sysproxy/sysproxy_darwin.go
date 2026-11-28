@@ -458,7 +458,17 @@ func exportProxyCACerts() string {
 	return bundlePath
 }
 
-// setEnvProxyPlatform sets HTTP(S)_PROXY/ALL_PROXY and NODE_EXTRA_CA_CERTS in
+// caBundleEnvVars lists the CA bundle environment variables set to
+// proxy_ca_bundle.pem so Node/Electron, OpenSSL/Go, Python requests, and curl
+// all trust the macOS Keychain roots (including corporate CAs and Lux MITM CA).
+var caBundleEnvVars = []string{
+	"NODE_EXTRA_CA_CERTS",
+	"SSL_CERT_FILE",
+	"REQUESTS_CA_BUNDLE",
+	"CURL_CA_BUNDLE",
+}
+
+// setEnvProxyPlatform sets HTTP(S)_PROXY/ALL_PROXY and CA bundle env vars in
 // the GUI session environment via `launchctl setenv`.
 func setEnvProxyPlatform(addr string) {
 	url := "http://" + addr
@@ -472,32 +482,39 @@ func setEnvProxyPlatform(addr string) {
 }
 
 // setNodeExtraCAPlatform exports ALL macOS system-trusted CAs into the PEM
-// bundle and points NODE_EXTRA_CA_CERTS at it. Separated from the proxy-env
-// setter so the manager can call it on every mode's connect, not just System.
+// bundle and points CA bundle env vars (Node/Python/OpenSSL/curl) at it.
+// Separated from the proxy-env setter so the manager can call it on every
+// mode's connect, not just System.
 func setNodeExtraCAPlatform() {
 	if bundlePath := exportProxyCACerts(); bundlePath != "" {
-		_ = exec.Command("launchctl", "setenv", "NODE_EXTRA_CA_CERTS", bundlePath).Run()
-		log.Infoln("[sysproxy] NODE_EXTRA_CA_CERTS → %s", bundlePath)
+		for _, key := range caBundleEnvVars {
+			if err := exec.Command("launchctl", "setenv", key, bundlePath).Run(); err != nil {
+				log.Debugln("[sysproxy] launchctl setenv %s: %v", key, err)
+			}
+		}
+		log.Infoln("[sysproxy] CA bundle env vars (%s) → %s", strings.Join(caBundleEnvVars, ", "), bundlePath)
 	}
 }
 
-// clearNodeExtraCAPlatform removes NODE_EXTRA_CA_CERTS from the GUI session.
+// clearNodeExtraCAPlatform removes all CA bundle env vars from the GUI session.
 func clearNodeExtraCAPlatform() {
-	_ = exec.Command("launchctl", "unsetenv", "NODE_EXTRA_CA_CERTS").Run()
+	for _, key := range caBundleEnvVars {
+		_ = exec.Command("launchctl", "unsetenv", key).Run()
+	}
 }
 
 // clearEnvProxyPlatform removes the env vars set by setEnvProxyPlatform.
 func clearEnvProxyPlatform() {
 	keys := append([]string{}, envProxyVars...)
+	keys = append(keys, caBundleEnvVars...)
 	keys = append(keys,
-		"NODE_EXTRA_CA_CERTS",
 		// Legacy: unset even if we stopped setting them.
 		"NODE_TLS_REJECT_UNAUTHORIZED", "NODE_OPTIONS",
 	)
 	for _, key := range keys {
 		_ = exec.Command("launchctl", "unsetenv", key).Run()
 	}
-	log.Infoln("[sysproxy] cleared env proxy and Node TLS vars")
+	log.Infoln("[sysproxy] cleared env proxy and CA trust vars")
 }
 
 // getAllNetworkServices returns all ENABLED network services reported by

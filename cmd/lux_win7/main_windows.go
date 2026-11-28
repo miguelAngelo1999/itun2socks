@@ -37,15 +37,20 @@ type lockState struct {
 }
 
 type appController struct {
-	homeDir   string
-	corePath  string
-	port      int
-	secret    string
-	client    *http.Client
-	mu        sync.Mutex
-	coreCmd   *exec.Cmd
-	quitting  bool
-	connected bool
+	homeDir         string
+	corePath        string
+	port            int
+	secret          string
+	client          *http.Client
+	mu              sync.Mutex
+	coreCmd         *exec.Cmd
+	quitting        bool
+	connected       bool
+	coreVersion     string
+	availableUpdate *UpdateAvailable
+	checkingUpdate  bool
+	stopUpdateCh    chan struct{}
+	stopUpdateOnce  sync.Once
 }
 
 func main() {
@@ -93,10 +98,11 @@ func main() {
 	secret := randomSecret()
 
 	ctrl := &appController{
-		homeDir:  homeDir,
-		corePath: corePath,
-		port:     port,
-		secret:   secret,
+		homeDir:      homeDir,
+		corePath:     corePath,
+		port:         port,
+		secret:       secret,
+		stopUpdateCh: make(chan struct{}),
 		client: &http.Client{
 			Timeout: 6 * time.Second,
 			Transport: &http.Transport{
@@ -127,6 +133,9 @@ func main() {
 
 	// Watch core child process and respawn if it dies unexpectedly.
 	go ctrl.superviseCore()
+
+	// Check for appcast updates 10 seconds after startup and every 6 hours.
+	go ctrl.startUpdateLoop()
 
 	// Open browser dashboard immediately on interactive launch.
 	if !isStartup {
@@ -335,6 +344,154 @@ func (c *appController) openDashboard() {
 	openURL(c.dashboardURL())
 }
 
+func (c *appController) fetchCoreVersion() string {
+	data, code, err := c.doAPI(http.MethodGet, "/version", nil)
+	if err == nil && code == http.StatusOK {
+		var res struct {
+			Version string `json:"version"`
+		}
+		if json.Unmarshal(data, &res) == nil && strings.TrimSpace(res.Version) != "" {
+			v := strings.TrimSpace(res.Version)
+			c.mu.Lock()
+			c.coreVersion = v
+			c.mu.Unlock()
+			return v
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.coreVersion
+}
+
+func (c *appController) fetchLocalProxyAddr() string {
+	data, code, err := c.doAPI(http.MethodGet, "/setting", nil)
+	if err == nil && code == http.StatusOK {
+		var res struct {
+			Setting struct {
+				LocalServer struct {
+					Port int `json:"port"`
+				} `json:"localServer"`
+			} `json:"setting"`
+		}
+		if json.Unmarshal(data, &res) == nil && res.Setting.LocalServer.Port > 0 {
+			return fmt.Sprintf("http://127.0.0.1:%d", res.Setting.LocalServer.Port)
+		}
+	}
+	return DefaultLocalProxyAddr
+}
+
+func (c *appController) getAvailableUpdate() *UpdateAvailable {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.availableUpdate == nil {
+		return nil
+	}
+	cp := *c.availableUpdate
+	return &cp
+}
+
+func (c *appController) isCheckingUpdate() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.checkingUpdate
+}
+
+func (c *appController) openUpdateDownload() {
+	target := ReleasesPageURL
+	if upd := c.getAvailableUpdate(); upd != nil && isSafeHTTPURL(upd.DownloadURL) {
+		target = upd.DownloadURL
+	}
+	openURL(target)
+}
+
+func (c *appController) startUpdateLoop() {
+	initialTimer := time.NewTimer(10 * time.Second)
+	defer initialTimer.Stop()
+	select {
+	case <-initialTimer.C:
+		c.checkForUpdates(false)
+	case <-c.stopUpdateCh:
+		return
+	}
+
+	ticker := time.NewTicker(6 * time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			c.checkForUpdates(false)
+		case <-c.stopUpdateCh:
+			return
+		}
+	}
+}
+
+func (c *appController) checkForUpdates(interactive bool) {
+	c.mu.Lock()
+	if c.quitting || c.checkingUpdate {
+		c.mu.Unlock()
+		return
+	}
+	c.checkingUpdate = true
+	c.mu.Unlock()
+
+	defer func() {
+		c.mu.Lock()
+		c.checkingUpdate = false
+		c.mu.Unlock()
+	}()
+
+	curVer := c.fetchCoreVersion()
+	if !isValidSemver(curVer) {
+		if interactive {
+			msg := fmt.Sprintf("Unable to determine current version (core reported %q).\n\nOpen %s in your browser?", curVer, ReleasesPageURL)
+			if showYesNoBox("Lux", msg, 0x40) {
+				openURL(ReleasesPageURL)
+			}
+		}
+		return
+	}
+
+	connected := c.refreshConnected()
+	proxyAddr := ""
+	if connected {
+		proxyAddr = c.fetchLocalProxyAddr()
+	}
+	urls := ResolveAppcastURLs(c.homeDir)
+	upd, err := CheckForUpdateWithFallback(curVer, urls, connected, proxyAddr)
+	if err != nil {
+		if interactive {
+			msg := fmt.Sprintf("Could not check for updates:\n%v\n\nOpen %s in your browser?", err, ReleasesPageURL)
+			if showYesNoBox("Lux", msg, 0x30) {
+				openURL(ReleasesPageURL)
+			}
+		}
+		return
+	}
+
+	c.mu.Lock()
+	c.availableUpdate = upd
+	c.mu.Unlock()
+
+	updateTrayTooltip(c)
+
+	if interactive {
+		if upd != nil {
+			msg := fmt.Sprintf("Lux v%s is available (current: v%s).", upd.Version, upd.CurrentVersion)
+			if upd.Notes != "" {
+				msg += "\n\n" + upd.Notes
+			}
+			msg += "\n\nDownload the update now?"
+			if showYesNoBox("Lux Update Available", msg, 0x40) {
+				c.openUpdateDownload()
+			}
+		} else {
+			cleanCur := strings.TrimPrefix(strings.TrimPrefix(curVer, "v"), "V")
+			showInfoBox("Lux", fmt.Sprintf("You are up to date (Lux v%s).", cleanCur))
+		}
+	}
+}
+
 func (c *appController) shutdown() {
 	c.mu.Lock()
 	if c.quitting {
@@ -344,6 +501,12 @@ func (c *appController) shutdown() {
 	c.quitting = true
 	cmd := c.coreCmd
 	c.mu.Unlock()
+
+	c.stopUpdateOnce.Do(func() {
+		if c.stopUpdateCh != nil {
+			close(c.stopUpdateCh)
+		}
+	})
 
 	// Ask lux_core to cleanly restore WinINET system proxy and exit.
 	_, _, _ = c.doAPI(http.MethodPost, "/manager/stop", nil)
@@ -403,4 +566,23 @@ func showErrorBox(title, msg string) {
 	u32 := windows.NewLazySystemDLL("user32.dll")
 	mb := u32.NewProc("MessageBoxW")
 	_, _, _ = mb.Call(0, uintptr(unsafe.Pointer(mPtr)), uintptr(unsafe.Pointer(tPtr)), 0x10) // MB_ICONERROR
+}
+
+func showInfoBox(title, msg string) {
+	tPtr, _ := windows.UTF16PtrFromString(title)
+	mPtr, _ := windows.UTF16PtrFromString(msg)
+	u32 := windows.NewLazySystemDLL("user32.dll")
+	mb := u32.NewProc("MessageBoxW")
+	_, _, _ = mb.Call(0, uintptr(unsafe.Pointer(mPtr)), uintptr(unsafe.Pointer(tPtr)), 0x40) // MB_OK | MB_ICONINFORMATION
+}
+
+func showYesNoBox(title, msg string, icon uint32) bool {
+	tPtr, _ := windows.UTF16PtrFromString(title)
+	mPtr, _ := windows.UTF16PtrFromString(msg)
+	u32 := windows.NewLazySystemDLL("user32.dll")
+	mb := u32.NewProc("MessageBoxW")
+	const mbYesNo = 0x04
+	const idYes = 6
+	r, _, _ := mb.Call(0, uintptr(unsafe.Pointer(mPtr)), uintptr(unsafe.Pointer(tPtr)), uintptr(mbYesNo|icon))
+	return r == idYes
 }

@@ -15,6 +15,7 @@ import (
 
 	"github.com/igoogolx/itun2socks/internal/cfg/distribution/rule_engine"
 	"github.com/igoogolx/itun2socks/internal/constants"
+	"github.com/igoogolx/itun2socks/internal/luxwig"
 	C "github.com/igoogolx/itun2socks/pkg/clash/constant"
 	"github.com/igoogolx/itun2socks/pkg/log"
 )
@@ -334,6 +335,21 @@ func (e *Engine) processDecryptedStreamH1(
 		}
 
 		outReq := prepareUpstreamH1Request(req.WithContext(ctx))
+		if luxwig.DefaultEngine.IsEnabled() {
+			procPath := ""
+			if meta != nil {
+				procPath = meta.ProcessPath
+			}
+			luxwig.DefaultEngine.ApplyTenantHeaders(outReq, procPath)
+			if verdict := luxwig.DefaultEngine.InspectRequest(outReq, procPath); verdict.Action == "block" {
+				displayURL := FormatURLForLog(evalURL, e.redactQueryEnabled())
+				ruleDesc := formatLuxWigBlockDesc(verdict)
+				log.Warnln(log.FormatLog(log.TcpPrefix, "[DENY] [LUXWIG_DLP] [MITM] %s %s%s matched %s → BLOCK"),
+					req.Method, displayURL, formatProcTag(meta), ruleDesc)
+				WriteH1BlockResponse(clientConn, ruleDesc, displayURL, req.Method)
+				return
+			}
+		}
 		resp, err := pool.get(policy).RoundTrip(outReq)
 		if err != nil {
 			displayURL := FormatURLForLog(evalURL, e.redactQueryEnabled())
@@ -342,6 +358,22 @@ func (e *Engine) processDecryptedStreamH1(
 			msg := fmt.Sprintf("Lux MITM upstream error: %v", err)
 			_, _ = fmt.Fprintf(clientConn, "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(msg), msg)
 			return
+		}
+
+		if luxwig.DefaultEngine.IsEnabled() {
+			procPath := ""
+			if meta != nil {
+				procPath = meta.ProcessPath
+			}
+			if verdict := luxwig.DefaultEngine.InspectResponse(outReq, resp, procPath); verdict.Action == "block" {
+				_ = resp.Body.Close()
+				displayURL := FormatURLForLog(evalURL, e.redactQueryEnabled())
+				ruleDesc := formatLuxWigBlockDesc(verdict)
+				log.Warnln(log.FormatLog(log.TcpPrefix, "[DENY] [LUXWIG_DLP] [MITM] %s %s%s response matched %s → BLOCK"),
+					req.Method, displayURL, formatProcTag(meta), ruleDesc)
+				WriteH1BlockResponse(clientConn, ruleDesc, displayURL, req.Method)
+				return
+			}
 		}
 
 		e.logURLRequest(req.Method, evalURL, meta, matchedRule, isURLRule, resp, "H1")
@@ -388,6 +420,16 @@ func (e *Engine) HandlePlainHTTPProxyRequest(req *http.Request, procPath string)
 	pool := newPolicyTransportPool(e, meta)
 	defer pool.closeAll()
 	outReq := prepareUpstreamH1Request(req)
+	if luxwig.DefaultEngine.IsEnabled() {
+		luxwig.DefaultEngine.ApplyTenantHeaders(outReq, procPath)
+		if verdict := luxwig.DefaultEngine.InspectRequest(outReq, procPath); verdict.Action == "block" {
+			displayURL := FormatURLForLog(fullURL, e.redactQueryEnabled())
+			ruleDesc := formatLuxWigBlockDesc(verdict)
+			log.Warnln(log.FormatLog(log.TcpPrefix, "[DENY] [LUXWIG_DLP] %s %s%s matched %s → BLOCK"),
+				req.Method, displayURL, formatProcTag(meta), ruleDesc)
+			return BuildPlainHTTPBlockResponse(req, ruleDesc, displayURL), true
+		}
+	}
 	resp, err := pool.get(policy).RoundTrip(outReq)
 	if err != nil {
 		displayURL := FormatURLForLog(fullURL, e.redactQueryEnabled())
@@ -405,6 +447,16 @@ func (e *Engine) HandlePlainHTTPProxyRequest(req *http.Request, procPath string)
 			ContentLength: int64(len(body)),
 			Request:       req,
 		}, true
+	}
+	if luxwig.DefaultEngine.IsEnabled() {
+		if verdict := luxwig.DefaultEngine.InspectResponse(outReq, resp, procPath); verdict.Action == "block" {
+			_ = resp.Body.Close()
+			displayURL := FormatURLForLog(fullURL, e.redactQueryEnabled())
+			ruleDesc := formatLuxWigBlockDesc(verdict)
+			log.Warnln(log.FormatLog(log.TcpPrefix, "[DENY] [LUXWIG_DLP] %s %s%s response matched %s → BLOCK"),
+				req.Method, displayURL, formatProcTag(meta), ruleDesc)
+			return BuildPlainHTTPBlockResponse(req, ruleDesc, displayURL), true
+		}
 	}
 	e.logURLRequest(req.Method, fullURL, meta, matchedRule, true, resp, "HTTP")
 	return resp, true
@@ -468,12 +520,19 @@ func (e *Engine) handleWebSocketUpgrade(
 		upstreamConn = tlsUp
 	}
 
-	hook := e.getWSFrameHook()
+	hook := e.getWSFrameHookForMeta(meta)
 	outReq := req.Clone(ctx)
 	outReq.RequestURI = ""
 	outReq.Header.Del("Proxy-Authorization")
 	outReq.Header.Del("Proxy-Connection")
 	stripLuxHeaders(outReq.Header)
+	if luxwig.DefaultEngine.IsEnabled() {
+		procPath := ""
+		if meta != nil {
+			procPath = meta.ProcessPath
+		}
+		luxwig.DefaultEngine.ApplyTenantHeaders(outReq, procPath)
+	}
 	if hook != nil {
 		// Strip permessage-deflate only when frame inspection is active so text frames are uncompressed.
 		outReq.Header.Del("Sec-WebSocket-Extensions")

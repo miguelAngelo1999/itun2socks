@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"unsafe"
@@ -20,6 +21,17 @@ var (
 	fwpmLayerALEAuthConnectV4 = windows.GUID{
 		Data1: 0xc38d57d1, Data2: 0x05a7, Data3: 0x4c33,
 		Data4: [8]byte{0x90, 0x4f, 0x7f, 0xbc, 0xee, 0xe6, 0x0e, 0x82},
+	}
+	fwpmLayerALEAuthConnectV6 = windows.GUID{
+		Data1: 0x4a72393b, Data2: 0x319f, Data3: 0x44bc,
+		Data4: [8]byte{0x84, 0xc3, 0xba, 0x54, 0xdc, 0xb3, 0xb6, 0xb4},
+	}
+	wfpAuthConnectLayers = []struct {
+		label string
+		guid  windows.GUID
+	}{
+		{label: "v4", guid: fwpmLayerALEAuthConnectV4},
+		{label: "v6", guid: fwpmLayerALEAuthConnectV6},
 	}
 	fwpmConditionALEAppID = windows.GUID{
 		Data1: 0xd78e1e87, Data2: 0x8644, Data3: 0x4ea5,
@@ -128,8 +140,42 @@ var (
 	procFwpmGetAppIdFromFileName0 = fwpuclnt.NewProc("FwpmGetAppIdFromFileName0")
 	procFwpmFreeMemory0           = fwpuclnt.NewProc("FwpmFreeMemory0")
 
-	kernel32                      = windows.NewLazySystemDLL("kernel32.dll")
+	kernel32                       = windows.NewLazySystemDLL("kernel32.dll")
 	procQueryFullProcessImageNameW = kernel32.NewProc("QueryFullProcessImageNameW")
+
+	ole32            = windows.NewLazySystemDLL("ole32.dll")
+	procCoCreateGuid = ole32.NewProc("CoCreateGuid")
+)
+
+// Indirection hooks for WFP Win32 syscalls so unit tests can verify V4+V6
+// filter construction, teardown, and rollback deterministically without BFE.
+var (
+	fwpmEngineOpenFn = func(session *fwpmSession0) (uintptr, uintptr) {
+		var engine uintptr
+		r, _, _ := procFwpmEngineOpen0.Call(0, 10, 0, uintptr(unsafe.Pointer(session)), uintptr(unsafe.Pointer(&engine))) // 10 = RPC_C_AUTHN_WINNT
+		return engine, r
+	}
+	fwpmEngineCloseFn = func(engine uintptr) {
+		procFwpmEngineClose0.Call(engine)
+	}
+	fwpmSubLayerAddFn = func(engine uintptr, sublayer *fwpmSublayer0) uintptr {
+		r, _, _ := procFwpmSubLayerAdd0.Call(engine, uintptr(unsafe.Pointer(sublayer)), 0)
+		return r
+	}
+	fwpmSubLayerDeleteByKeyFn = func(engine uintptr, key *windows.GUID) {
+		procFwpmSubLayerDeleteByKey0.Call(engine, uintptr(unsafe.Pointer(key)))
+	}
+	fwpmFilterAddFn = func(engine uintptr, filter *fwpmFilter0) (uint64, uintptr) {
+		var filterId uint64
+		r, _, _ := procFwpmFilterAdd0.Call(engine, uintptr(unsafe.Pointer(filter)), 0, uintptr(unsafe.Pointer(&filterId)))
+		return filterId, r
+	}
+	fwpmFilterDeleteByKeyFn = func(engine uintptr, key *windows.GUID) {
+		procFwpmFilterDeleteByKey0.Call(engine, uintptr(unsafe.Pointer(key)))
+	}
+	getWfpAppIDFn  = getWfpAppID
+	freeWfpAppIDFn = freeWfpAppID
+	newGUIDFn      = newGUID
 )
 
 type WfpBypass struct {
@@ -165,15 +211,16 @@ func initWfpBypassLocked() error {
 		displayData: fwpmDisplayData0{name: name, description: desc},
 		flags:       fwpmSessionFlagDynamic,
 	}
-	var engine uintptr
-	r, _, _ := procFwpmEngineOpen0.Call(0, 10, 0, uintptr(unsafe.Pointer(session)), uintptr(unsafe.Pointer(&engine))) // 10 = RPC_C_AUTHN_WINNT
+	engine, r := fwpmEngineOpenFn(session)
+	runtime.KeepAlive(name)
+	runtime.KeepAlive(desc)
 	if r != 0 {
 		return fmt.Errorf("FwpmEngineOpen0 failed: 0x%08x", r)
 	}
-	sublayerKey := newGUID()
+	sublayerKey := newGUIDFn()
 	sublayerName, err := windows.UTF16PtrFromString("Lux Bypass Sublayer")
 	if err != nil {
-		procFwpmEngineClose0.Call(engine)
+		fwpmEngineCloseFn(engine)
 		return fmt.Errorf("UTF16PtrFromString(sublayer name): %w", err)
 	}
 	sublayer := &fwpmSublayer0{
@@ -181,9 +228,10 @@ func initWfpBypassLocked() error {
 		displayData: fwpmDisplayData0{name: sublayerName},
 		weight:      0xFFFF,
 	}
-	r, _, _ = procFwpmSubLayerAdd0.Call(engine, uintptr(unsafe.Pointer(sublayer)), 0)
+	r = fwpmSubLayerAddFn(engine, sublayer)
+	runtime.KeepAlive(sublayerName)
 	if r != 0 {
-		procFwpmEngineClose0.Call(engine)
+		fwpmEngineCloseFn(engine)
 		return fmt.Errorf("FwpmSubLayerAdd0 failed: 0x%08x", r)
 	}
 	globalWfpBypass = &WfpBypass{engine: engine, sublayerKey: sublayerKey}
@@ -220,12 +268,11 @@ func addProcessBypassWithProtocolLocked(exePath string, proto constants.RuleProt
 		return fmt.Errorf("WFP bypass not initialized")
 	}
 
-	appID, err := getWfpAppID(exePath)
+	appID, err := getWfpAppIDFn(exePath)
 	if err != nil {
 		return fmt.Errorf("getWfpAppID(%q): %w", exePath, err)
 	}
-	defer freeWfpAppID(appID)
-	filterKey := newGUID()
+	defer freeWfpAppIDFn(appID)
 
 	var conditions [2]fwpmFilterCondition0
 	conditions[0] = fwpmFilterCondition0{
@@ -249,31 +296,47 @@ func addProcessBypassWithProtocolLocked(exePath string, proto constants.RuleProt
 		numConditions = 2
 	}
 
-	filterName, err := windows.UTF16PtrFromString(fmt.Sprintf("Lux Bypass (%s): %s", protoLabel, filepath.Base(exePath)))
-	if err != nil {
-		return fmt.Errorf("UTF16PtrFromString(filter name): %w", err)
+	var addedKeys []windows.GUID
+	var addedIDs []uint64
+	for _, layer := range wfpAuthConnectLayers {
+		filterKey := newGUIDFn()
+		filterName, err := windows.UTF16PtrFromString(fmt.Sprintf("Lux Bypass (%s/%s): %s", protoLabel, layer.label, filepath.Base(exePath)))
+		if err != nil {
+			for _, k := range addedKeys {
+				key := k
+				fwpmFilterDeleteByKeyFn(globalWfpBypass.engine, &key)
+			}
+			return fmt.Errorf("UTF16PtrFromString(filter name %s): %w", layer.label, err)
+		}
+		weight := fwpValue0{valueType: fwpEmptyValue}
+		filter := &fwpmFilter0{
+			filterKey:   filterKey,
+			displayData: fwpmDisplayData0{name: filterName},
+			// Clear action right (hard/veto permit) so explicit process permits in
+			// our 0xFFFF sublayer override ApplyUdpBlock's lower-weight 0x8000 block sublayer.
+			flags:         fwpmFilterFlagClearActionRight,
+			layerKey:      layer.guid,
+			sublayerKey:   globalWfpBypass.sublayerKey,
+			weight:        weight,
+			numConditions: numConditions,
+			conditions:    &conditions[0],
+			action:        fwpmAction0{actionType: fwpActionPermit},
+		}
+		filterId, r := fwpmFilterAddFn(globalWfpBypass.engine, filter)
+		runtime.KeepAlive(filterName)
+		runtime.KeepAlive(&conditions)
+		if r != 0 {
+			for _, k := range addedKeys {
+				key := k
+				fwpmFilterDeleteByKeyFn(globalWfpBypass.engine, &key)
+			}
+			return fmt.Errorf("FwpmFilterAdd0 failed for %q (%s/%s): 0x%08x", exePath, protoLabel, layer.label, r)
+		}
+		addedKeys = append(addedKeys, filterKey)
+		addedIDs = append(addedIDs, filterId)
 	}
-	weight := fwpValue0{valueType: fwpEmptyValue}
-	filter := &fwpmFilter0{
-		filterKey:   filterKey,
-		displayData: fwpmDisplayData0{name: filterName},
-		// Clear action right (hard/veto permit) so explicit process permits in
-		// our 0xFFFF sublayer override ApplyUdpBlock's lower-weight 0x8000 block sublayer.
-		flags:         fwpmFilterFlagClearActionRight,
-		layerKey:      fwpmLayerALEAuthConnectV4,
-		sublayerKey:   globalWfpBypass.sublayerKey,
-		weight:        weight,
-		numConditions: numConditions,
-		conditions:    &conditions[0],
-		action:        fwpmAction0{actionType: fwpActionPermit},
-	}
-	var filterId uint64
-	r, _, _ := procFwpmFilterAdd0.Call(globalWfpBypass.engine, uintptr(unsafe.Pointer(filter)), 0, uintptr(unsafe.Pointer(&filterId)))
-	if r != 0 {
-		return fmt.Errorf("FwpmFilterAdd0 failed for %q (%s): 0x%08x", exePath, protoLabel, r)
-	}
-	globalWfpBypass.filterKeys = append(globalWfpBypass.filterKeys, filterKey)
-	log.Infoln(log.FormatLog(log.ExecutorPrefix, "WFP bypass: added %s permit for %v (filterId=%d)"), protoLabel, filepath.Base(exePath), filterId)
+	globalWfpBypass.filterKeys = append(globalWfpBypass.filterKeys, addedKeys...)
+	log.Infoln(log.FormatLog(log.ExecutorPrefix, "WFP bypass: added %s permit (v4+v6) for %v (filterIds=%v)"), protoLabel, filepath.Base(exePath), addedIDs)
 	return nil
 }
 
@@ -289,11 +352,11 @@ func closeWfpBypassLocked() {
 	}
 	for _, key := range globalWfpBypass.filterKeys {
 		k := key
-		procFwpmFilterDeleteByKey0.Call(globalWfpBypass.engine, uintptr(unsafe.Pointer(&k)))
+		fwpmFilterDeleteByKeyFn(globalWfpBypass.engine, &k)
 	}
 	k := globalWfpBypass.sublayerKey
-	procFwpmSubLayerDeleteByKey0.Call(globalWfpBypass.engine, uintptr(unsafe.Pointer(&k)))
-	procFwpmEngineClose0.Call(globalWfpBypass.engine)
+	fwpmSubLayerDeleteByKeyFn(globalWfpBypass.engine, &k)
+	fwpmEngineCloseFn(globalWfpBypass.engine)
 	globalWfpBypass.filterKeys = nil
 	globalWfpBypass = nil
 	log.Infoln("%s", log.FormatLog(log.ExecutorPrefix, "WFP bypass: closed"))
@@ -302,7 +365,7 @@ func closeWfpBypassLocked() {
 type WfpUdpBlock struct {
 	engine      uintptr
 	sublayerKey windows.GUID
-	filterKey   windows.GUID
+	filterKeys  []windows.GUID
 }
 
 var (
@@ -310,9 +373,20 @@ var (
 	globalWfpUdpBlock *WfpUdpBlock
 )
 
-// ApplyUdpBlock adds a dynamic WFP block sublayer and filter on FWPM_LAYER_ALE_AUTH_CONNECT_V4
-// for protocol UDP (17) where remote port != 53 (DNS). The session is dynamic so Windows
-// cleans it up automatically if the process exits or stops.
+func rollbackUdpBlock(engine uintptr, filterKeys []windows.GUID, sublayerKey windows.GUID) {
+	for _, key := range filterKeys {
+		k := key
+		fwpmFilterDeleteByKeyFn(engine, &k)
+	}
+	kSublayer := sublayerKey
+	fwpmSubLayerDeleteByKeyFn(engine, &kSublayer)
+	fwpmEngineCloseFn(engine)
+}
+
+// ApplyUdpBlock adds a dynamic WFP block sublayer and filters on BOTH
+// FWPM_LAYER_ALE_AUTH_CONNECT_V4 and FWPM_LAYER_ALE_AUTH_CONNECT_V6
+// for protocol UDP (17) where remote port != 53 (DNS). The session is dynamic
+// so Windows cleans it up automatically if the process exits or stops.
 func ApplyUdpBlock() error {
 	udpBlockMu.Lock()
 	defer udpBlockMu.Unlock()
@@ -320,81 +394,102 @@ func ApplyUdpBlock() error {
 		return nil
 	}
 
-	name, _ := windows.UTF16PtrFromString("Lux Dynamic UDP Block")
-	desc, _ := windows.UTF16PtrFromString("Blocks UDP traffic (except DNS) when upstream proxy lacks UDP support")
+	name, err := windows.UTF16PtrFromString("Lux Dynamic UDP Block")
+	if err != nil {
+		return fmt.Errorf("UTF16PtrFromString(UDP block session name): %w", err)
+	}
+	desc, err := windows.UTF16PtrFromString("Blocks IPv4 and IPv6 UDP traffic (except DNS) when upstream proxy lacks UDP support")
+	if err != nil {
+		return fmt.Errorf("UTF16PtrFromString(UDP block session desc): %w", err)
+	}
 	session := &fwpmSession0{
 		displayData: fwpmDisplayData0{name: name, description: desc},
 		flags:       fwpmSessionFlagDynamic,
 	}
-	var engine uintptr
-	r, _, _ := procFwpmEngineOpen0.Call(0, 10, 0, uintptr(unsafe.Pointer(session)), uintptr(unsafe.Pointer(&engine))) // 10 = RPC_C_AUTHN_WINNT
+	engine, r := fwpmEngineOpenFn(session)
+	runtime.KeepAlive(name)
+	runtime.KeepAlive(desc)
 	if r != 0 {
 		return fmt.Errorf("FwpmEngineOpen0 failed for UDP block: 0x%08x", r)
 	}
 
-	sublayerKey := newGUID()
-	sublayerName, _ := windows.UTF16PtrFromString("Lux UDP Block Sublayer")
+	sublayerKey := newGUIDFn()
+	sublayerName, err := windows.UTF16PtrFromString("Lux UDP Block Sublayer")
+	if err != nil {
+		fwpmEngineCloseFn(engine)
+		return fmt.Errorf("UTF16PtrFromString(UDP block sublayer name): %w", err)
+	}
 	sublayer := &fwpmSublayer0{
 		sublayerKey: sublayerKey,
 		displayData: fwpmDisplayData0{name: sublayerName},
 		weight:      0x8000,
 	}
-	r, _, _ = procFwpmSubLayerAdd0.Call(engine, uintptr(unsafe.Pointer(sublayer)), 0)
+	r = fwpmSubLayerAddFn(engine, sublayer)
+	runtime.KeepAlive(sublayerName)
 	if r != 0 {
-		procFwpmEngineClose0.Call(engine)
+		fwpmEngineCloseFn(engine)
 		return fmt.Errorf("FwpmSubLayerAdd0 failed for UDP block: 0x%08x", r)
 	}
 
-	filterKey := newGUID()
-	filterName, _ := windows.UTF16PtrFromString("Lux UDP Block: Drop non-DNS UDP")
-	conditions := [2]fwpmFilterCondition0{
-		{
-			fieldKey:  fwpmConditionIPProtocol,
-			matchType: fwpMatchEqual,
-			conditionValue: fwpConditionValue0{
-				valueType: fwpConditionValueTypeUInt8,
-				value:     17, // IPPROTO_UDP
+	var filterKeys []windows.GUID
+	var filterIDs []uint64
+	for _, layer := range wfpAuthConnectLayers {
+		filterKey := newGUIDFn()
+		filterName, err := windows.UTF16PtrFromString(fmt.Sprintf("Lux UDP Block: Drop non-DNS UDP (%s)", layer.label))
+		if err != nil {
+			rollbackUdpBlock(engine, filterKeys, sublayerKey)
+			return fmt.Errorf("UTF16PtrFromString(UDP block filter name %s): %w", layer.label, err)
+		}
+		conditions := [2]fwpmFilterCondition0{
+			{
+				fieldKey:  fwpmConditionIPProtocol,
+				matchType: fwpMatchEqual,
+				conditionValue: fwpConditionValue0{
+					valueType: fwpConditionValueTypeUInt8,
+					value:     17, // IPPROTO_UDP
+				},
 			},
-		},
-		{
-			fieldKey:  fwpmConditionIPRemotePort,
-			matchType: fwpMatchNotEqual,
-			conditionValue: fwpConditionValue0{
-				valueType: fwpConditionValueTypeUInt16,
-				value:     53, // DNS
+			{
+				fieldKey:  fwpmConditionIPRemotePort,
+				matchType: fwpMatchNotEqual,
+				conditionValue: fwpConditionValue0{
+					valueType: fwpConditionValueTypeUInt16,
+					value:     53, // DNS
+				},
 			},
-		},
-	}
-	weight := fwpValue0{valueType: fwpEmptyValue}
-	filter := &fwpmFilter0{
-		filterKey:     filterKey,
-		displayData:   fwpmDisplayData0{name: filterName},
-		layerKey:      fwpmLayerALEAuthConnectV4,
-		sublayerKey:   sublayerKey,
-		weight:        weight,
-		numConditions: 2,
-		conditions:    &conditions[0],
-		action:        fwpmAction0{actionType: fwpActionBlock},
-	}
-	var filterId uint64
-	r, _, _ = procFwpmFilterAdd0.Call(engine, uintptr(unsafe.Pointer(filter)), 0, uintptr(unsafe.Pointer(&filterId)))
-	if r != 0 {
-		k := sublayerKey
-		procFwpmSubLayerDeleteByKey0.Call(engine, uintptr(unsafe.Pointer(&k)))
-		procFwpmEngineClose0.Call(engine)
-		return fmt.Errorf("FwpmFilterAdd0 failed for UDP block: 0x%08x", r)
+		}
+		weight := fwpValue0{valueType: fwpEmptyValue}
+		filter := &fwpmFilter0{
+			filterKey:     filterKey,
+			displayData:   fwpmDisplayData0{name: filterName},
+			layerKey:      layer.guid,
+			sublayerKey:   sublayerKey,
+			weight:        weight,
+			numConditions: 2,
+			conditions:    &conditions[0],
+			action:        fwpmAction0{actionType: fwpActionBlock},
+		}
+		filterId, r := fwpmFilterAddFn(engine, filter)
+		runtime.KeepAlive(filterName)
+		runtime.KeepAlive(&conditions)
+		if r != 0 {
+			rollbackUdpBlock(engine, filterKeys, sublayerKey)
+			return fmt.Errorf("FwpmFilterAdd0 failed for UDP block (%s): 0x%08x", layer.label, r)
+		}
+		filterKeys = append(filterKeys, filterKey)
+		filterIDs = append(filterIDs, filterId)
 	}
 
 	globalWfpUdpBlock = &WfpUdpBlock{
 		engine:      engine,
 		sublayerKey: sublayerKey,
-		filterKey:   filterKey,
+		filterKeys:  filterKeys,
 	}
-	log.Infoln(log.FormatLog(log.ExecutorPrefix, "WFP UDP block: activated (filterId=%d)"), filterId)
+	log.Infoln(log.FormatLog(log.ExecutorPrefix, "WFP UDP block: activated v4+v6 (filterIds=%v)"), filterIDs)
 	return nil
 }
 
-// CloseUdpBlock explicitly tears down the dynamic WFP UDP block filter, sublayer, and engine.
+// CloseUdpBlock explicitly tears down the dynamic WFP UDP block filters (v4+v6), sublayer, and engine.
 func CloseUdpBlock() {
 	udpBlockMu.Lock()
 	defer udpBlockMu.Unlock()
@@ -402,13 +497,15 @@ func CloseUdpBlock() {
 		return
 	}
 
-	kFilter := globalWfpUdpBlock.filterKey
-	procFwpmFilterDeleteByKey0.Call(globalWfpUdpBlock.engine, uintptr(unsafe.Pointer(&kFilter)))
+	for _, key := range globalWfpUdpBlock.filterKeys {
+		k := key
+		fwpmFilterDeleteByKeyFn(globalWfpUdpBlock.engine, &k)
+	}
 
 	kSublayer := globalWfpUdpBlock.sublayerKey
-	procFwpmSubLayerDeleteByKey0.Call(globalWfpUdpBlock.engine, uintptr(unsafe.Pointer(&kSublayer)))
+	fwpmSubLayerDeleteByKeyFn(globalWfpUdpBlock.engine, &kSublayer)
 
-	procFwpmEngineClose0.Call(globalWfpUdpBlock.engine)
+	fwpmEngineCloseFn(globalWfpUdpBlock.engine)
 	globalWfpUdpBlock = nil
 	log.Infoln("%s", log.FormatLog(log.ExecutorPrefix, "WFP UDP block: closed"))
 }
@@ -617,7 +714,6 @@ func freeWfpAppID(blob *fwpByteBlob) {
 
 func newGUID() windows.GUID {
 	var guid windows.GUID
-	coCreateGuid := windows.NewLazySystemDLL("ole32.dll").NewProc("CoCreateGuid")
-	coCreateGuid.Call(uintptr(unsafe.Pointer(&guid)))
+	procCoCreateGuid.Call(uintptr(unsafe.Pointer(&guid)))
 	return guid
 }
