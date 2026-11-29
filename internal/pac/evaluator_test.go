@@ -4,6 +4,8 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -334,5 +336,80 @@ func TestLiveWPAD(t *testing.T) {
 		res := compiled.Eval(s.url, s.host)
 		dirs := ParseDirectives(res)
 		t.Logf("Eval(%s) => %q (directives: %+v)", s.host, res, dirs)
+	}
+}
+
+func TestGoLookup_NegativeCacheAndCoalescingPreventPacTimeouts(t *testing.T) {
+	ClearDNSCache()
+	defer ClearDNSCache()
+
+	// Simulate a corporate LAN where direct external DNS queries stall/fail
+	// (only the upstream proxy can resolve external domains like Gmail CDNs).
+	var lookupCalls atomic.Int32
+	SetLocalLookup(func(ctx context.Context, host string) ([]string, error) {
+		lookupCalls.Add(1)
+		select {
+		case <-time.After(120 * time.Millisecond):
+			return nil, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+	defer SetLocalLookup(nil)
+
+	systemDNSProviderMu.Lock()
+	prevProvider := systemDNSProvider
+	systemDNSProvider = func() ([]string, []string) { return nil, nil }
+	systemDNSProviderMu.Unlock()
+	defer func() {
+		systemDNSProviderMu.Lock()
+		systemDNSProvider = prevProvider
+		systemDNSProviderMu.Unlock()
+	}()
+
+	// Corporate PAC with 4 consecutive isInNet(dnsResolve(host), ...) checks.
+	// Without negative caching, 4 misses would exceed EvalRaw's 1500ms timeout.
+	js := `
+function FindProxyForURL(url, host) {
+    if (isInNet(dnsResolve(host), "10.0.0.0", "255.0.0.0")) return "DIRECT";
+    if (isInNet(dnsResolve(host), "172.16.0.0", "255.240.0.0")) return "DIRECT";
+    if (isInNet(dnsResolve(host), "192.168.0.0", "255.255.0.0")) return "DIRECT";
+    if (isInNet(host, "127.0.0.0", "255.0.0.0")) return "DIRECT";
+    return "PROXY 10.8.0.1:8082";
+}
+`
+	compiled, err := Compile(js)
+	if err != nil {
+		t.Fatalf("Compile error: %v", err)
+	}
+
+	start := time.Now()
+	const targetHost = "lh3.gmail-cdn-negcache.invalid"
+	var wg sync.WaitGroup
+	results := make([]string, 8)
+	timeouts := make([]bool, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			results[idx], timeouts[idx] = compiled.EvalRaw("https://"+targetHost+":443/", targetHost)
+		}(i)
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+
+	for i := 0; i < 8; i++ {
+		if timeouts[i] {
+			t.Fatalf("goroutine %d unexpectedly timed out", i)
+		}
+		if results[i] != "PROXY 10.8.0.1:8082" {
+			t.Fatalf("goroutine %d got %q, want PROXY 10.8.0.1:8082", i, results[i])
+		}
+	}
+	if calls := lookupCalls.Load(); calls != 1 {
+		t.Fatalf("expected exactly 1 coalesced+negative-cached DNS lookup across 8 concurrent PAC evals (32 isInNet checks), got %d", calls)
+	}
+	if elapsed > 600*time.Millisecond {
+		t.Fatalf("expected fast coalesced eval (<600ms), took %v", elapsed)
 	}
 }

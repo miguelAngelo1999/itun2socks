@@ -7,12 +7,28 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
+	"github.com/igoogolx/itun2socks/internal/blackbox"
 	"github.com/igoogolx/itun2socks/internal/pac"
 	"github.com/igoogolx/itun2socks/pkg/clash/component/dialer"
 	C "github.com/igoogolx/itun2socks/pkg/clash/constant"
 	"github.com/igoogolx/itun2socks/pkg/log"
 )
+
+var lastPacBlackboxAt atomic.Int64
+
+func recordPacIncident(kind, msg string) {
+	now := time.Now().Unix()
+	prev := lastPacBlackboxAt.Load()
+	if now-prev < 60 {
+		return
+	}
+	if lastPacBlackboxAt.CompareAndSwap(prev, now) {
+		blackbox.Record(kind, msg)
+	}
+}
 
 func looksLikeUpstreamDeny(err error) bool {
 	if err == nil {
@@ -138,11 +154,13 @@ func (p *PacDynamic) DialContext(ctx context.Context, metadata *C.Metadata, opts
 	if !hasPAC {
 		// No compiled PAC for this PAC-only proxy means we have no upstream to
 		// dial. Fail the dial rather than leak traffic DIRECT.
+		recordPacIncident("pac-unavailable", fmt.Sprintf("no compiled PAC for proxy %s (dest %s)", p.proxyId, host))
 		return nil, fmt.Errorf("pac-dynamic: no PAC available for proxy %s (dest %s)", p.proxyId, host)
 	}
 	if timedOut {
 		// Ambiguous: a timeout is not a resolved DIRECT. Fail rather than leak
 		// the connection around the proxy.
+		recordPacIncident("pac-eval-timeout", fmt.Sprintf("PAC eval timed out for proxy %s (dest %s)", p.proxyId, host))
 		return nil, fmt.Errorf("pac-dynamic: PAC eval timed out for proxy %s (dest %s)", p.proxyId, host)
 	}
 

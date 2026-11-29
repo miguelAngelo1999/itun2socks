@@ -26,11 +26,23 @@ import (
 
 type LocalLookupFunc func(ctx context.Context, host string) ([]string, error)
 
+const (
+	dnsNegCacheTTL = 60 * time.Second
+)
+
+type dnsInflightCall struct {
+	done chan struct{}
+	ip   string
+}
+
 var (
-	dnsCache      *lru.Cache[string, string]
-	dnsCacheOnce  sync.Once
-	localLookup   LocalLookupFunc
-	localLookupMu sync.RWMutex
+	dnsCache        *lru.Cache[string, string]
+	dnsNegCache     *lru.Cache[string, time.Time]
+	dnsCacheOnce    sync.Once
+	dnsInflightMu   sync.Mutex
+	dnsInflight     = make(map[string]*dnsInflightCall)
+	localLookup     LocalLookupFunc
+	localLookupMu   sync.RWMutex
 
 	excludedTunIface string
 	excludedTunMu    sync.RWMutex
@@ -43,8 +55,21 @@ func getDNSCache() *lru.Cache[string, string] {
 	dnsCacheOnce.Do(func() {
 		c, _ := lru.New[string, string](512)
 		dnsCache = c
+		nc, _ := lru.New[string, time.Time](1024)
+		dnsNegCache = nc
 	})
 	return dnsCache
+}
+
+func getDNSNegCache() *lru.Cache[string, time.Time] {
+	getDNSCache()
+	return dnsNegCache
+}
+
+// ClearDNSCache purges both positive and negative PAC DNS caches (call on network change).
+func ClearDNSCache() {
+	getDNSCache().Purge()
+	getDNSNegCache().Purge()
 }
 
 // SetLocalLookup sets the local DNS resolver callback (e.g. from local DHCP client).
@@ -125,11 +150,10 @@ func GoLookup(host string) string {
 }
 
 func goLookup(host string) string {
-	cache := getDNSCache()
-	if v, ok := cache.Get(host); ok {
-		return v
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return ""
 	}
-
 	if ip := net.ParseIP(host); ip != nil {
 		if !isFakeIP(ip) && ip.To4() != nil {
 			return host
@@ -137,18 +161,63 @@ func goLookup(host string) string {
 		return ""
 	}
 
-	// 1. Try local lookup if registered
+	cache := getDNSCache()
+	if v, ok := cache.Get(host); ok {
+		return v
+	}
+
+	negCache := getDNSNegCache()
+	if exp, ok := negCache.Get(host); ok {
+		if time.Now().Before(exp) {
+			return ""
+		}
+		negCache.Remove(host)
+	}
+
+	// Coalesce concurrent lookups for the same hostname (e.g. Gmail opening
+	// 20 parallel connections to lh3.googleusercontent.com) so we never
+	// stampede DNS or starve EvalRaw's timeout budget.
+	dnsInflightMu.Lock()
+	if call, ok := dnsInflight[host]; ok {
+		dnsInflightMu.Unlock()
+		<-call.done
+		return call.ip
+	}
+	call := &dnsInflightCall{done: make(chan struct{})}
+	dnsInflight[host] = call
+	dnsInflightMu.Unlock()
+
+	result := goLookupUncached(host)
+	if result != "" {
+		cache.Add(host, result)
+		negCache.Remove(host)
+	} else {
+		// Negative-cache misses for 60s so a PAC with multiple isInNet(dnsResolve(host), ...)
+		// checks pays at most ONE bounded lookup instead of multiplying timeouts.
+		negCache.Add(host, time.Now().Add(dnsNegCacheTTL))
+	}
+
+	call.ip = result
+	close(call.done)
+	dnsInflightMu.Lock()
+	delete(dnsInflight, host)
+	dnsInflightMu.Unlock()
+	return result
+}
+
+func goLookupUncached(host string) string {
+	// 1. Try local lookup if registered (TUN/Mixed mode).
+	// Tight 250ms budget keeps worst-case PAC dnsResolve well below EvalRaw's 1500ms timeout.
 	localLookupMu.RLock()
 	fn := localLookup
 	localLookupMu.RUnlock()
 	if fn != nil {
-		localCtx, localCancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+		localCtx, localCancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 		addrs, err := fn(localCtx, host)
 		localCancel()
 		if err == nil {
 			for _, a := range addrs {
 				if ip := net.ParseIP(a); ip != nil && ip.To4() != nil && !isFakeIP(ip) {
-					cache.Add(host, a)
 					return a
 				}
 			}
@@ -160,35 +229,36 @@ func goLookup(host string) string {
 	// refuses to query DNS for single-label names when no DNS suffix is set and
 	// stalls for seconds in LLMNR/NetBIOS before failing with "no such host".
 	if !strings.Contains(host, ".") {
-		sysCtx, sysCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		sysCtx, sysCancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 		ipStr := querySystemDNS(sysCtx, host)
 		sysCancel()
 		if ipStr != "" {
-			cache.Add(host, ipStr)
 			return ipStr
 		}
 	}
 
-	// 3. Fallback to OS native resolver directly (uses DHCP search domains, /etc/hosts, mDNS/LLMNR)
-	osCtx, osCancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
-	defer osCancel()
-	if ips, err := net.DefaultResolver.LookupIP(osCtx, "ip4", host); err == nil {
-		for _, ip := range ips {
-			if ip4 := ip.To4(); ip4 != nil && !isFakeIP(ip4) {
-				s := ip4.String()
-				cache.Add(host, s)
-				return s
+	// 3. OS native resolver fallback ONLY when localLookup is not active.
+	// In TUN/Mixed mode (localLookup != nil), OS DNS is hijacked to Lux's
+	// Fake-IP server (10.255.0.2), which only returns rejected 198.18.x.x IPs
+	// and wasted up to 800ms per external lookup.
+	if fn == nil {
+		osCtx, osCancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+		defer osCancel()
+		if ips, err := net.DefaultResolver.LookupIP(osCtx, "ip4", host); err == nil {
+			for _, ip := range ips {
+				if ip4 := ip.To4(); ip4 != nil && !isFakeIP(ip4) {
+					return ip4.String()
+				}
 			}
 		}
 	}
 
-	// 4. Direct UDP DNS fallback for multi-label hosts if OS resolver returned
-	// nothing or only Fake-IPs.
+	// 4. Direct UDP DNS fallback for multi-label hosts (bounded to 300ms so total
+	// worst-case cold lookup stays ~550ms, well below EvalRaw's 1500ms timeout).
 	if strings.Contains(host, ".") {
-		sysCtx, sysCancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+		sysCtx, sysCancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 		defer sysCancel()
 		if ipStr := querySystemDNS(sysCtx, host); ipStr != "" {
-			cache.Add(host, ipStr)
 			return ipStr
 		}
 	}
@@ -203,8 +273,9 @@ var (
 	myIPMu    sync.RWMutex
 )
 
-// RefreshMyIP re-derives the local IP (call on network change).
+// RefreshMyIP re-derives the local IP and clears PAC DNS caches (call on network change).
 func RefreshMyIP() {
+	ClearDNSCache()
 	myIPMu.Lock()
 	defer myIPMu.Unlock()
 	myIPCache = detectMyIP()
