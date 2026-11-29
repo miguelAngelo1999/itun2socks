@@ -9,10 +9,11 @@ var (
 )
 
 type option struct {
-	interfaceName string
-	fallbackBind  bool
-	addrReuse     bool
-	routingMark   int
+	interfaceName      string
+	fallbackBind       bool
+	addrReuse          bool
+	routingMark        int
+	multiIfaceFallback bool
 }
 
 type Option func(opt *option)
@@ -20,6 +21,16 @@ type Option func(opt *option)
 func WithInterface(name string) Option {
 	return func(opt *option) {
 		opt.interfaceName = name
+	}
+}
+
+// WithMultiIfaceFallback enables Happy-Eyeballs multi-interface fallback when
+// interfaceName is empty (unbound). Useful for reaching upstream proxies that
+// are only reachable via a secondary interface (e.g., Wi-Fi LAN while Ethernet
+// holds the primary default route).
+func WithMultiIfaceFallback(enable bool) Option {
+	return func(opt *option) {
+		opt.multiIfaceFallback = enable
 	}
 }
 

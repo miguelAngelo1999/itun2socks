@@ -178,7 +178,7 @@ func (p *PacDynamic) DialContext(ctx context.Context, metadata *C.Metadata, opts
 				targetIP = net.ParseIP(ipStr)
 			}
 
-			directOpts := opts
+			directOpts := append([]dialer.Option(nil), opts...)
 			defIface := dialer.DefaultInterface.Load()
 			// If target IP is NOT covered by bypass excluded prefixes and is NOT a private IP
 			// (which could be routed over a corporate VPN utun interface), bind default interface
@@ -203,7 +203,7 @@ func (p *PacDynamic) DialContext(ctx context.Context, metadata *C.Metadata, opts
 			upstreamIP = net.ParseIP(ipStr)
 		}
 
-		childOpts := opts
+		childOpts := append([]dialer.Option(nil), opts...)
 		defIface := dialer.DefaultInterface.Load()
 		if defIface != "" && upstreamIP != nil && !pac.IsBypassed(upstreamIP) && !upstreamIP.IsPrivate() {
 			childOpts = append(childOpts, dialer.WithInterface(defIface))

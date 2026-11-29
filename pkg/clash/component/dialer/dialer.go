@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strings"
 
 	"github.com/igoogolx/itun2socks/pkg/clash/component/resolver"
 )
@@ -89,6 +90,15 @@ func dialContext(ctx context.Context, network string, destination net.IP, port s
 		o(opt)
 	}
 
+	if opt.multiIfaceFallback && opt.interfaceName == "" && strings.HasPrefix(network, "tcp") &&
+		destination != nil && !destination.IsLoopback() && !destination.IsUnspecified() {
+		return dialContextMultiIface(ctx, network, destination, port, opt)
+	}
+
+	return dialSingle(ctx, network, destination, port, opt)
+}
+
+func dialSingle(ctx context.Context, network string, destination net.IP, port string, opt *option) (net.Conn, error) {
 	dialer := &net.Dialer{}
 	if opt.interfaceName != "" {
 		if opt.fallbackBind {

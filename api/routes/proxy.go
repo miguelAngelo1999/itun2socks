@@ -183,7 +183,7 @@ func getProxyDelay(w http.ResponseWriter, r *http.Request) {
 	// whatever interface its subnet requires (e.g. VPN on utun7) without
 	// mutating global dialer.DefaultInterface (which would race with concurrent
 	// delay tests and live DIRECT traffic).
-	delay, _, err := p.URLTest(ctx, url, dialer.WithInterface(""))
+	delay, _, err := p.URLTest(ctx, url, dialer.WithInterface(""), dialer.WithMultiIfaceFallback(true))
 	if err != nil {
 		// PAC-only proxies (empty server + pacUrl) route per connection through
 		// whatever upstream the PAC selects. A strict URLTest (HEAD through the

@@ -216,8 +216,9 @@ func dialProxyBypassTun(ctx context.Context, addr string) (net.Conn, error) {
 	}
 
 	// Private / bypassed / WireGuard proxy (e.g. 10.8.0.1:8082): let the kernel
-	// pick the right interface (LAN or WireGuard utun) rather than pinning en0.
-	return dialer.DialContext(ctx, "tcp4", net.JoinHostPort(targetHost, port), dialer.WithInterface(""))
+	// pick the right interface (LAN or WireGuard utun), with multi-interface fallback
+	// when reachable only on a secondary NIC (e.g., Wi-Fi while Ethernet is primary).
+	return dialer.DialContext(ctx, "tcp4", net.JoinHostPort(targetHost, port), dialer.WithInterface(""), dialer.WithMultiIfaceFallback(true))
 }
 
 // ProbeResult holds the outcome of probing one proxy.

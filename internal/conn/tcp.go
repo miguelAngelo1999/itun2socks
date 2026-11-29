@@ -127,7 +127,7 @@ func NewTcpConn(ctx context.Context, metadata *C.Metadata, rule rule_engine.Rule
 		return nil, errAuthLatched
 	}
 
-	c, err := connDialer.DialContext(ctx, metadata, dialer.WithInterface(""))
+	c, err := connDialer.DialContext(ctx, metadata, dialer.WithInterface(""), dialer.WithMultiIfaceFallback(true))
 	if err != nil && isUpstreamAuthError(err) {
 		// Upstream rejected the credentials: latch + notify the UI (debounced
 		// inside ReportAuthFailed) so the user is asked to retype, and stop
