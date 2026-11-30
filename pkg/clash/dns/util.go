@@ -162,7 +162,9 @@ func batchExchange(ctx context.Context, clients []dnsClient, m *D.Msg) (msg *D.M
 	var (
 		nxMu        sync.Mutex
 		nxdomainMsg *D.Msg
+		emptyMsg    *D.Msg
 	)
+	ipQuery := m != nil && len(m.Question) > 0 && isIPRequest(m.Question[0])
 	for _, client := range clients {
 		r := client
 		fast.Go(func() (any, error) {
@@ -181,6 +183,17 @@ func batchExchange(ctx context.Context, clients []dnsClient, m *D.Msg) (msg *D.M
 				nxMu.Unlock()
 				return nil, errors.New("name error")
 			}
+			// A faster public/ISP resolver can return NOERROR with zero answers
+			// (NODATA) for an internal/split-VPN hostname; hold it as a fallback
+			// so another resolver (e.g. VPN DNS) can still supply an A/AAAA record.
+			if ipQuery && resp.Rcode == D.RcodeSuccess && len(resp.Answer) == 0 {
+				nxMu.Lock()
+				if emptyMsg == nil {
+					emptyMsg = resp
+				}
+				nxMu.Unlock()
+				return nil, errors.New("empty answer")
+			}
 			return resp, nil
 		})
 	}
@@ -190,6 +203,9 @@ func batchExchange(ctx context.Context, clients []dnsClient, m *D.Msg) (msg *D.M
 		return elm.(*D.Msg), nil
 	}
 
+	if emptyMsg != nil {
+		return emptyMsg, nil
+	}
 	if nxdomainMsg != nil {
 		return nxdomainMsg, nil
 	}

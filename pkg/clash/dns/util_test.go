@@ -9,18 +9,17 @@ import (
 	D "github.com/miekg/dns"
 )
 
-type stubDnsClient struct {
+type stubDNSClient struct {
 	delay time.Duration
-	rcode int
-	ip    net.IP
+	resp  *D.Msg
 	err   error
 }
 
-func (s *stubDnsClient) GetServers() []string { return []string{"stub"} }
-func (s *stubDnsClient) Exchange(m *D.Msg) (*D.Msg, error) {
+func (s *stubDNSClient) Exchange(m *D.Msg) (*D.Msg, error) {
 	return s.ExchangeContext(context.Background(), m)
 }
-func (s *stubDnsClient) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) {
+
+func (s *stubDNSClient) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) {
 	if s.delay > 0 {
 		select {
 		case <-time.After(s.delay):
@@ -31,50 +30,69 @@ func (s *stubDnsClient) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, 
 	if s.err != nil {
 		return nil, s.err
 	}
-	resp := new(D.Msg)
-	resp.SetReply(m)
-	resp.Rcode = s.rcode
-	if s.ip != nil {
-		resp.Answer = append(resp.Answer, &D.A{
-			Hdr: D.RR_Header{Name: m.Question[0].Name, Rrtype: D.TypeA, Class: D.ClassINET, Ttl: 60},
-			A:   s.ip,
-		})
-	}
-	return resp, nil
+	return s.resp, nil
 }
 
-func TestBatchExchange_NXDOMAINDoesNotBeatSuccess(t *testing.T) {
-	q := new(D.Msg)
-	q.SetQuestion("wpad.", D.TypeA)
+func (s *stubDNSClient) GetServers() []string {
+	return []string{"stub"}
+}
 
-	fastNX := &stubDnsClient{delay: 0, rcode: D.RcodeNameError}
-	slowOK := &stubDnsClient{delay: 30 * time.Millisecond, rcode: D.RcodeSuccess, ip: net.ParseIP("10.1.2.3").To4()}
+func newQuestionMsg(name string, qtype uint16) *D.Msg {
+	m := new(D.Msg)
+	m.SetQuestion(D.Fqdn(name), qtype)
+	return m
+}
 
-	resp, err := batchExchange(context.Background(), []dnsClient{fastNX, slowOK}, q)
+func TestBatchExchangePrefersAnswerOverFastNODATA(t *testing.T) {
+	q := newQuestionMsg("planos-saude-grupo.duckdns.org", D.TypeA)
+
+	nodata := handleMsgWithEmptyAnswer(q)
+
+	withAnswer := new(D.Msg)
+	withAnswer.SetReply(q)
+	withAnswer.Answer = []D.RR{
+		&D.A{
+			Hdr: D.RR_Header{
+				Name:   D.Fqdn("planos-saude-grupo.duckdns.org"),
+				Rrtype: D.TypeA,
+				Class:  D.ClassINET,
+				Ttl:    60,
+			},
+			A: net.ParseIP("10.10.102.49").To4(),
+		},
+	}
+
+	clients := []dnsClient{
+		&stubDNSClient{delay: 1 * time.Millisecond, resp: nodata},
+		&stubDNSClient{delay: 25 * time.Millisecond, resp: withAnswer},
+	}
+
+	got, err := batchExchange(context.Background(), clients, q)
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatalf("batchExchange returned unexpected error: %v", err)
 	}
-	if resp.Rcode != D.RcodeSuccess {
-		t.Fatalf("expected RcodeSuccess, got %d", resp.Rcode)
+	if len(got.Answer) != 1 {
+		t.Fatalf("expected 1 answer record, got %d", len(got.Answer))
 	}
-	ips := msgToIP(resp)
-	if len(ips) != 1 || !ips[0].Equal(net.ParseIP("10.1.2.3")) {
-		t.Fatalf("expected [10.1.2.3], got %v", ips)
+	if ips := msgToIP(got); len(ips) != 1 || ips[0].String() != "10.10.102.49" {
+		t.Fatalf("expected 10.10.102.49, got %v", ips)
 	}
 }
 
-func TestBatchExchange_AllNXDOMAINReturnsNXDOMAIN(t *testing.T) {
-	q := new(D.Msg)
-	q.SetQuestion("nonexistent.local.", D.TypeA)
+func TestBatchExchangeFallsBackToEmptyAnswerWhenAllNODATA(t *testing.T) {
+	q := newQuestionMsg("no-record.example.org", D.TypeA)
+	nodata := handleMsgWithEmptyAnswer(q)
 
-	c1 := &stubDnsClient{rcode: D.RcodeNameError}
-	c2 := &stubDnsClient{delay: 10 * time.Millisecond, rcode: D.RcodeNameError}
-
-	resp, err := batchExchange(context.Background(), []dnsClient{c1, c2}, q)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	clients := []dnsClient{
+		&stubDNSClient{resp: nodata},
+		&stubDNSClient{resp: nodata},
 	}
-	if resp.Rcode != D.RcodeNameError {
-		t.Fatalf("expected RcodeNameError, got %d", resp.Rcode)
+
+	got, err := batchExchange(context.Background(), clients, q)
+	if err != nil {
+		t.Fatalf("batchExchange returned unexpected error: %v", err)
+	}
+	if got.Rcode != D.RcodeSuccess || len(got.Answer) != 0 {
+		t.Fatalf("expected empty NOERROR fallback, got rcode=%d answers=%d", got.Rcode, len(got.Answer))
 	}
 }

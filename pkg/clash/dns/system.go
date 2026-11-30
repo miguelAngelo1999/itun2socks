@@ -61,6 +61,15 @@ func (s *systemClient) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Ms
 	return mRes, err
 }
 
+var (
+	luxTunDNSv4Prefix    = netip.MustParsePrefix("10.255.0.0/16")
+	luxFakeIPDNSv4Prefix = netip.MustParsePrefix("198.18.0.0/15")
+)
+
+func isLuxReservedIPv4(addr netip.Addr) bool {
+	return luxTunDNSv4Prefix.Contains(addr) || luxFakeIPDNSv4Prefix.Contains(addr)
+}
+
 func (s *systemClient) update() error {
 	dns, err := system_dns.ResolveServers(s.ifaceName)
 	if err != nil {
@@ -72,13 +81,19 @@ func (s *systemClient) update() error {
 	nameserver := make([]NameServer, 0, len(dns))
 	for _, item := range dns {
 		itemAddr, err := netip.ParseAddr(item)
-		if err == nil && itemAddr.Is4() {
-			nameserver = append(nameserver, NameServer{
-				Addr:      net.JoinHostPort(item, "53"),
-				Interface: s.ifaceName,
-			})
+		if err != nil || !itemAddr.Is4() || itemAddr.IsLoopback() || isLuxReservedIPv4(itemAddr) {
+			continue
 		}
-
+		iface := s.ifaceName
+		// Private/VPN DNS servers (e.g. 10.10.102.1 on utun4) must use kernel
+		// routing rather than binding the physical default interface.
+		if itemAddr.IsPrivate() || itemAddr.IsLinkLocalUnicast() {
+			iface = ""
+		}
+		nameserver = append(nameserver, NameServer{
+			Addr:      net.JoinHostPort(item, "53"),
+			Interface: iface,
+		})
 	}
 
 	res = transform(nameserver, s.getDialer, nil)

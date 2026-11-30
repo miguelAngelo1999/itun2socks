@@ -9,11 +9,12 @@ var (
 )
 
 type option struct {
-	interfaceName      string
-	fallbackBind       bool
-	addrReuse          bool
-	routingMark        int
-	multiIfaceFallback bool
+	interfaceName         string
+	fallbackBind          bool
+	addrReuse             bool
+	routingMark           int
+	multiIfaceFallback    bool
+	bypassIfaceForPrivate bool
 }
 
 type Option func(opt *option)
@@ -21,6 +22,15 @@ type Option func(opt *option)
 func WithInterface(name string) Option {
 	return func(opt *option) {
 		opt.interfaceName = name
+	}
+}
+
+// WithBypassIfaceForPrivate skips binding interfaceName when dialing loopback,
+// link-local, or RFC1918 private destinations (excluding Lux's TUN/FakeIP
+// subnets) so the kernel routing table can direct them over VPN utuns or LAN.
+func WithBypassIfaceForPrivate(enable bool) Option {
+	return func(opt *option) {
+		opt.bypassIfaceForPrivate = enable
 	}
 }
 

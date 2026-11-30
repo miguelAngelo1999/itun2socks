@@ -102,7 +102,7 @@ func NewTcpConn(ctx context.Context, metadata *C.Metadata, rule rule_engine.Rule
 			if err != nil {
 				return nil, err
 			}
-			return directDialer.DialContext(ctx, metadata, dialer.WithInterface(defaultInterface))
+			return directDialer.DialContext(ctx, metadata, dialer.WithInterface(defaultInterface), dialer.WithBypassIfaceForPrivate(true))
 		}
 	}
 
@@ -116,7 +116,7 @@ func NewTcpConn(ctx context.Context, metadata *C.Metadata, rule rule_engine.Rule
 	// Passing WithInterface("") overrides the default and lets the kernel
 	// route through whatever interface the proxy server's subnet requires.
 	if policy == constants.PolicyDirect {
-		return connDialer.DialContext(ctx, metadata, dialer.WithInterface(defaultInterface))
+		return connDialer.DialContext(ctx, metadata, dialer.WithInterface(defaultInterface), dialer.WithBypassIfaceForPrivate(true))
 	}
 
 	// This is a proxy dial. If the upstream has already rejected our

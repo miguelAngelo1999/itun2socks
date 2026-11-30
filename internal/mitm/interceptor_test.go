@@ -592,3 +592,99 @@ func TestMITM_ProcessScopedAutoSpliceAndNonWebALPN(t *testing.T) {
 	_ = bytes.NewReader
 	_ = binary.BigEndian
 }
+
+func TestHandleConnTargetedScopeSkipsUntargeted(t *testing.T) {
+	eng := newTestEngine(t, []string{
+		"URL-PREFIX,https://targeted.example.test/api,DIRECT",
+	})
+	dialCalled := false
+	eng.SetCallbacks(
+		func(ctx context.Context, meta *C.Metadata, policy constants.Policy) (net.Conn, error) {
+			dialCalled = true
+			return nil, io.EOF
+		},
+		nil,
+		nil,
+	)
+
+	cl, sv := net.Pipe()
+	defer cl.Close()
+	defer sv.Close()
+
+	meta := &C.Metadata{
+		NetWork: C.TCP,
+		Host:    "planos-saude-grupo.duckdns.org",
+		DstPort: 443,
+	}
+	passthrough, handled := eng.HandleConn(context.Background(), sv, meta, testPolicyRule{policy: constants.PolicyDirect})
+	if handled || passthrough != nil {
+		t.Fatalf("expected untargeted host in targeted scope to return (nil, false), got (%v, %v)", passthrough, handled)
+	}
+	if dialCalled {
+		t.Fatalf("expected dialPolicy NOT to be called for untargeted host")
+	}
+}
+
+func TestHandleConnUpstreamTLSFailureFallsBackToRawSplice(t *testing.T) {
+	const host = "dnat-fail.example.test"
+	eng := NewEngine(t.TempDir())
+	if err := eng.CertManager.EnsureCA(); err != nil {
+		t.Fatalf("EnsureCA failed: %v", err)
+	}
+	eng.skipTrustCheck = true
+	eng.UpdateConfig(Config{
+		Enabled:            true,
+		Scope:              "broad",
+		AutoSplice:         true,
+		ProtectRejectRules: true,
+		RedactUrlQuery:     true,
+	})
+	eng.SetCallbacks(
+		func(ctx context.Context, meta *C.Metadata, policy constants.Policy) (net.Conn, error) {
+			upClient, upServer := net.Pipe()
+			go func() {
+				// Simulate a broken/reset upstream TLS handshake (e.g. DNAT asymmetric path).
+				_, _ = upServer.Write([]byte("NOT-TLS-GARBAGE\r\n"))
+				_ = upServer.Close()
+			}()
+			return upClient, nil
+		},
+		nil,
+		nil,
+	)
+
+	cClient, cServer := net.Pipe()
+	defer cClient.Close()
+	defer cServer.Close()
+
+	type res struct {
+		passthrough net.Conn
+		handled     bool
+	}
+	resCh := make(chan res, 1)
+	go func() {
+		meta := &C.Metadata{NetWork: C.TCP, Host: host, DstPort: 443}
+		p, h := eng.HandleConn(context.Background(), cServer, meta, testPolicyRule{policy: constants.PolicyDirect})
+		resCh <- res{passthrough: p, handled: h}
+	}()
+
+	go func() {
+		tc := tls.Client(cClient, &tls.Config{
+			ServerName:         host,
+			InsecureSkipVerify: true,
+			NextProtos:         []string{"h2", "http/1.1"},
+		})
+		_ = tc.Handshake()
+	}()
+
+	got := <-resCh
+	if got.handled || got.passthrough == nil {
+		t.Fatalf("expected upstream TLS failure to fall back to raw splice (passthrough != nil, handled == false), got (%v, %v)", got.passthrough, got.handled)
+	}
+	if !LooksLikeTLSClientHello(CapturedBytes(got.passthrough)) {
+		t.Fatalf("expected captured ClientHello in passthrough conn, got %d bytes", len(CapturedBytes(got.passthrough)))
+	}
+	if _, ok := eng.Bypass.LookupMTLS(host); ok {
+		t.Fatalf("expected transient upstream TLS failure NOT to cache mTLS bypass")
+	}
+}

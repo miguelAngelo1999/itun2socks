@@ -98,9 +98,24 @@ func dialContext(ctx context.Context, network string, destination net.IP, port s
 	return dialSingle(ctx, network, destination, port, opt)
 }
 
+var (
+	_, luxTunNet, _    = net.ParseCIDR("10.255.0.0/16")
+	_, luxFakeIPNet, _ = net.ParseCIDR("198.18.0.0/15")
+)
+
+func isPrivateKernelRouteIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if luxTunNet.Contains(ip) || luxFakeIPNet.Contains(ip) {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsPrivate()
+}
+
 func dialSingle(ctx context.Context, network string, destination net.IP, port string, opt *option) (net.Conn, error) {
 	dialer := &net.Dialer{}
-	if opt.interfaceName != "" {
+	if opt.interfaceName != "" && !(opt.bypassIfaceForPrivate && isPrivateKernelRouteIP(destination)) {
 		if opt.fallbackBind {
 			if err := fallbackBindIfaceToDialer(opt.interfaceName, dialer, network, destination); err != nil {
 				return nil, err

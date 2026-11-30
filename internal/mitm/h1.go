@@ -134,11 +134,18 @@ func (e *Engine) HandleConn(
 
 	targetHost := net.JoinHostPort(effectiveHost, portStr)
 
-	// Stage 5: mTLS auto-detect — if upstream sends CertificateRequest, bumping
-	// would break client-cert authentication. Probe once, cache, and splice raw.
-	if e.upstreamWantsClientCert(ctx, effectiveHost, portStr, meta, initialPolicy) {
+	// Stage 5: Probe upstream TLS — if upstream sends CertificateRequest (mTLS) or
+	// fails its TLS handshake (e.g. asymmetric routing / incompatible TLS), splice
+	// raw instead of attempting MITM bump.
+	probeRes, probeErr := e.probeUpstreamTLS(ctx, effectiveHost, portStr, meta, initialPolicy)
+	switch probeRes {
+	case upstreamProbeMTLS:
 		log.Infoln(log.FormatLog(log.TcpPrefix, "[MITM] %s%s — mTLS detected, splicing raw (bypass cached)"),
 			effectiveHost, formatProcTag(meta))
+		return peekedConn, false
+	case upstreamProbeTLSFailed:
+		log.Warnln(log.FormatLog(log.TcpPrefix, "[MITM] %s%s — upstream TLS handshake failed (%v), splicing raw"),
+			effectiveHost, formatProcTag(meta), probeErr)
 		return peekedConn, false
 	}
 
@@ -216,15 +223,28 @@ func (e *Engine) HandleConn(
 	return nil, true
 }
 
-// upstreamWantsClientCert probes whether host:port sends a TLS CertificateRequest.
-func (e *Engine) upstreamWantsClientCert(
+type upstreamProbeResult int
+
+const (
+	upstreamProbeOK upstreamProbeResult = iota
+	upstreamProbeMTLS
+	upstreamProbeTLSFailed
+)
+
+// probeUpstreamTLS probes whether host:port requests a client certificate (mTLS)
+// or fails the upstream TLS handshake so MITM can splice raw before sending a
+// ServerHello to the client.
+func (e *Engine) probeUpstreamTLS(
 	ctx context.Context,
 	hostOnly, portStr string,
 	baseMeta *C.Metadata,
 	policy constants.Policy,
-) bool {
+) (upstreamProbeResult, error) {
 	if cached, ok := e.Bypass.LookupMTLS(hostOnly); ok {
-		return cached
+		if cached {
+			return upstreamProbeMTLS, nil
+		}
+		return upstreamProbeOK, nil
 	}
 
 	probeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
@@ -233,8 +253,8 @@ func (e *Engine) upstreamWantsClientCert(
 	probeMeta := buildRequestMetadata(baseMeta, net.JoinHostPort(hostOnly, portStr))
 	rawConn, err := e.dialPolicy(probeCtx, probeMeta, policy)
 	if err != nil {
-		// Don't permanently cache transient dial errors.
-		return false
+		// Don't permanently cache transient dial errors; allow caller to proceed.
+		return upstreamProbeOK, nil
 	}
 	defer rawConn.Close()
 	_ = rawConn.SetDeadline(time.Now().Add(4 * time.Second))
@@ -242,16 +262,24 @@ func (e *Engine) upstreamWantsClientCert(
 	wantsClientCert := false
 	tlsConn := tls.Client(rawConn, &tls.Config{
 		ServerName:         hostOnly,
-		InsecureSkipVerify: true, // only inspecting whether CertificateRequest arrives
+		InsecureSkipVerify: true, // only inspecting handshake shape / reachability
 		GetClientCertificate: func(_ *tls.CertificateRequestInfo) (*tls.Certificate, error) {
 			wantsClientCert = true
 			return nil, fmt.Errorf("mtls-detected-abort")
 		},
 	})
-	_ = tlsConn.HandshakeContext(probeCtx)
+	hsErr := tlsConn.HandshakeContext(probeCtx)
+	if wantsClientCert {
+		e.Bypass.RecordMTLS(hostOnly, true)
+		return upstreamProbeMTLS, nil
+	}
+	if hsErr != nil {
+		// Do not cache transient/network upstream TLS errors; fall back to raw splice.
+		return upstreamProbeTLSFailed, hsErr
+	}
 
-	e.Bypass.RecordMTLS(hostOnly, wantsClientCert)
-	return wantsClientCert
+	e.Bypass.RecordMTLS(hostOnly, false)
+	return upstreamProbeOK, nil
 }
 
 // processDecryptedStreamH1 handles decrypted HTTP/1.1 (and plain HTTP :80) keep-alive
