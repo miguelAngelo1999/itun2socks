@@ -123,16 +123,20 @@ func NewTcpConn(ctx context.Context, metadata *C.Metadata, rule rule_engine.Rule
 	// credentials (407), fail fast instead of re-attempting the known-bad
 	// password on every request — the UI has been prompted to fix it and the
 	// latch clears when the manager restarts with new creds.
-	if blackbox.IsAuthLatched() {
+	// Only apply the global auth-failure latch & UI reauth prompt to the active
+	// selected proxy (PolicyProxy). A secondary named proxy failing auth on a
+	// custom rule must not poison or blame the selected proxy.
+	if policy == constants.PolicyProxy && blackbox.IsAuthLatched() {
 		return nil, errAuthLatched
 	}
 
 	c, err := connDialer.DialContext(ctx, metadata, dialer.WithInterface(""), dialer.WithMultiIfaceFallback(true))
-	if err != nil && isUpstreamAuthError(err) {
-		// Upstream rejected the credentials: latch + notify the UI (debounced
-		// inside ReportAuthFailed) so the user is asked to retype, and stop
-		// retrying this proxy until they do.
-		blackbox.ReportAuthFailed(connDialer.Addr())
+	if policy == constants.PolicyProxy {
+		if err == nil {
+			blackbox.ReportAuthSuccess()
+		} else if isUpstreamAuthError(err) {
+			blackbox.ReportAuthFailed(connDialer.Addr())
+		}
 	}
 	return c, err
 }

@@ -149,56 +149,113 @@ func CredentialExpired(proxyIds []string) {
 // (blackbox must not import configuration/api).
 var NotifyAuthFailed func()
 
-// Auth-failure latch. When the upstream proxy rejects the user's credentials
-// with 407, we must (a) tell the UI exactly once, and (b) STOP re-attempting
-// the upstream CONNECT on every subsequent request (which would hammer the
-// upstream with a known-bad password). The latch is checked on the data path
-// (conn.NewTcpConn) to fail those dials fast until the user saves new creds —
-// which restarts the manager and clears the latch.
+// Auth-failure latch. Require multiple consecutive upstream 407 responses within
+// a short window (with zero successful proxy dials in between) before latching
+// and prompting the user to retype credentials — a single transient 407 from
+// corporate Squid/AD auth hiccups or connection reuse must never falsely blame
+// an unchanged password. Even once latched, permit periodic self-healing probe
+// dials so recovery clears the latch automatically.
 var (
-	authLatchMu     sync.Mutex
-	authLatched     bool
-	authNotifiedAt  time.Time
+	authFailThreshold      = 4
+	authFailWindow         = 30 * time.Second
+	authLatchProbeInterval = 15 * time.Second
+	authNotifyCooldown     = 30 * time.Second
 )
 
-// ReportAuthFailed records an upstream 407 on the data path. It sets the latch
-// and notifies the UI, but debounces the notification so a burst of failing
-// requests only prompts the user once (not once per request). Safe to call
-// from many connection goroutines concurrently.
+var (
+	authLatchMu          sync.Mutex
+	authLatched          bool
+	authConsecutiveFails int
+	authFirstFailAt      time.Time
+	authNotifiedAt       time.Time
+	authLastProbeAt      time.Time
+)
+
+// ReportAuthFailed records an upstream 407 on the data path. Transient blips (< 4
+// consecutive 407s in 30s) do not latch or prompt the UI. Once the threshold is
+// reached, it latches and debounces UI notifications.
 func ReportAuthFailed(proxyAddr string) {
+	now := time.Now()
 	authLatchMu.Lock()
-	firstTime := !authLatched
-	authLatched = true
-	// Debounce the UI notification to at most once per 30s.
-	notify := firstTime || time.Since(authNotifiedAt) > 30*time.Second
-	if notify {
-		authNotifiedAt = time.Now()
+	if authLatched {
+		authLastProbeAt = now
+		notify := now.Sub(authNotifiedAt) > authNotifyCooldown
+		if notify {
+			authNotifiedAt = now
+		}
+		authLatchMu.Unlock()
+		if notify && NotifyAuthFailed != nil {
+			NotifyAuthFailed()
+		}
+		return
 	}
+
+	if authFirstFailAt.IsZero() || now.Sub(authFirstFailAt) > authFailWindow {
+		authConsecutiveFails = 0
+		authFirstFailAt = now
+	}
+	authConsecutiveFails++
+	if authConsecutiveFails < authFailThreshold {
+		fails := authConsecutiveFails
+		authLatchMu.Unlock()
+		Record("proxy-auth-blip", fmt.Sprintf("transient upstream 407 (%d/%d) from %s", fails, authFailThreshold, proxyAddr), nil)
+		return
+	}
+
+	authLatched = true
+	authLastProbeAt = now
+	authNotifiedAt = now
 	authLatchMu.Unlock()
 
-	if firstTime {
-		Record("proxy-auth-rejected", "upstream 407 on data path from "+proxyAddr, nil)
-	}
-	if notify && NotifyAuthFailed != nil {
+	Record("proxy-auth-rejected", "upstream 407 threshold reached on data path from "+proxyAddr, nil)
+	if NotifyAuthFailed != nil {
 		NotifyAuthFailed()
 	}
 }
 
-// IsAuthLatched reports whether the selected proxy's credentials were rejected
-// by the upstream and not yet corrected. The data path uses this to fail fast
-// instead of retrying a known-bad password.
-func IsAuthLatched() bool {
+// ReportAuthSuccess clears any pending 407 failure streak or active auth latch
+// when an upstream proxy dial succeeds, allowing transient auth hiccups to
+// self-heal without forcing a password prompt.
+func ReportAuthSuccess() {
 	authLatchMu.Lock()
-	defer authLatchMu.Unlock()
-	return authLatched
+	wasLatched := authLatched
+	authLatched = false
+	authConsecutiveFails = 0
+	authFirstFailAt = time.Time{}
+	authNotifiedAt = time.Time{}
+	authLastProbeAt = time.Time{}
+	authLatchMu.Unlock()
+
+	if wasLatched {
+		Record("proxy-auth-recovered", "upstream proxy auth succeeded — cleared auth latch", nil)
+	}
 }
 
-// ClearAuthLatch resets the latch. Called when the manager (re)starts — e.g.
-// after the user saves new credentials, which restarts the tunnel.
+// IsAuthLatched reports whether the selected proxy's credentials were rejected
+// repeatedly by the upstream and not yet corrected. Every authLatchProbeInterval
+// it lets one probe dial through so transient upstream recovery self-heals.
+func IsAuthLatched() bool {
+	now := time.Now()
+	authLatchMu.Lock()
+	defer authLatchMu.Unlock()
+	if !authLatched {
+		return false
+	}
+	if authLatchProbeInterval > 0 && now.Sub(authLastProbeAt) >= authLatchProbeInterval {
+		authLastProbeAt = now
+		return false
+	}
+	return true
+}
+
+// ClearAuthLatch resets the latch and streak. Called when the manager (re)starts.
 func ClearAuthLatch() {
 	authLatchMu.Lock()
 	authLatched = false
+	authConsecutiveFails = 0
+	authFirstFailAt = time.Time{}
 	authNotifiedAt = time.Time{}
+	authLastProbeAt = time.Time{}
 	authLatchMu.Unlock()
 }
 

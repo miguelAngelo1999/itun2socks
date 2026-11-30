@@ -101,19 +101,13 @@ func probeConnectivity(proxyAddr string) bool {
 		return false
 	}
 
-	// 200 = tunnel established, 407 = auth required (credential expired)
+	// 200 = tunnel established, 407 = proxy reachable (this probe intentionally
+	// sends no Proxy-Authorization header, so 407 must not invalidate saved creds).
 	response := string(buf[:n])
 	if len(response) >= 12 {
 		code := response[9:12]
-		if code == "200" {
+		if code == "200" || code == "407" {
 			return true
-		}
-		if code == "407" {
-			// Auth failed — proxy is reachable but creds are bad. Route through
-			// the shared latch+notify so the UI is prompted (debounced) and the
-			// data path fails fast until the user retypes the password.
-			ReportAuthFailed(proxyAddr)
-			return false
 		}
 	}
 	return false
