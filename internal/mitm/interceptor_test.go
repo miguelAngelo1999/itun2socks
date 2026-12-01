@@ -110,7 +110,7 @@ func newTestEngine(t *testing.T, rules []string) *Engine {
 		RedactUrlQuery:     true,
 	})
 
-	re, err := rule_engine.New("bypass_cn", rules)
+	re, err := rule_engine.New("custom_rules", rules)
 	if err != nil {
 		t.Fatalf("rule_engine.New failed: %v", err)
 	}
@@ -170,7 +170,7 @@ func TestMITM_H2MultiPolicyRoutingAndGRPCTrailers(t *testing.T) {
 	})
 	eng.SetRootCAsFunc(func() *x509.CertPool { return combinedRoots })
 
-	re, _ := rule_engine.New("bypass_cn", []string{
+	re, _ := rule_engine.New("custom_rules", []string{
 		"URL-PREFIX,https://video.example.test/shorts/,REJECT",
 		"URL-PREFIX,https://video.example.test/direct/,DIRECT",
 		"URL-PREFIX,https://video.example.test/grpc.,DIRECT",

@@ -55,7 +55,7 @@ func TestUrlKeywordAndRegexAndCommaSafety(t *testing.T) {
 		"URL-KEYWORD,youtube.com/live,PROXY",
 		"URL-KEYWORD,/tracking-pixel,REJECT",
 	}
-	eng, err := New("bypass_cn", rawRules)
+	eng, err := New("custom_rules", rawRules)
 	if err != nil {
 		t.Fatalf("New engine failed: %v", err)
 	}

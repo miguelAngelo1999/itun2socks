@@ -24,14 +24,27 @@ func trimArr(arr []string) (r []string) {
 
 func GetRuleIds() ([]string, error) {
 	ruleFiles, err := data.ReadDir("rules")
-	var rules []string
 	if err != nil {
 		return nil, err
 	}
+	present := make(map[string]bool, len(ruleFiles))
 	for _, rule := range ruleFiles {
-		rules = append(rules, rule.Name())
+		present[rule.Name()] = true
 	}
-	return rules, err
+	preferredOrder := []string{"proxy_all", "custom_rules", "bypass_except_proxy", "bypass_all"}
+	rules := make([]string, 0, len(ruleFiles))
+	for _, name := range preferredOrder {
+		if present[name] {
+			rules = append(rules, name)
+			delete(present, name)
+		}
+	}
+	for _, rule := range ruleFiles {
+		if present[rule.Name()] {
+			rules = append(rules, rule.Name())
+		}
+	}
+	return rules, nil
 }
 
 func Parse(name string, extraRules []string) ([]Rule, error) {
@@ -54,6 +67,12 @@ func ParseToParsedRules(name string, extraRules []string) ([]ParsedRule, error) 
 
 func parseToParsedRules(name string, extraRules []string, knownProxyIds []string) ([]ParsedRule, error) {
 	var rules []ParsedRule
+
+	// Map removed legacy Chinese/GFW ruleset names to custom_rules so older
+	// configs keep working seamlessly without failing startup.
+	if name == "bypass_cn" || name == "proxy_gfw" {
+		name = "custom_rules"
+	}
 
 	builtInItems, err := readFile("rules/" + name)
 	if err != nil {

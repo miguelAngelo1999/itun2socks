@@ -7,6 +7,5 @@ dist-ui
 geoData
 ./config.json
 tmp
-rules
 .Ds_Store
 temp

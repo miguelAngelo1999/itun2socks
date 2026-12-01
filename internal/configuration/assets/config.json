@@ -13,17 +13,16 @@
       "disableCache": true,
       "server": {
         "boost": [
-          "tcp://114.114.114.114:53",
-          "tcp://119.29.29.29:53",
-          "system://auto"
+          "system://auto",
+          "tcp://1.1.1.1:53",
+          "tcp://8.8.8.8:53"
         ],
         "local": [
-          "tcp://114.114.114.114:53",
           "system://auto"
         ],
         "remote": [
-          "tcp://8.8.8.8:53",
-          "tcp://1.1.1.1:53"
+          "tcp://1.1.1.1:53",
+          "tcp://8.8.8.8:53"
         ],
         "fakeIp": false
       },

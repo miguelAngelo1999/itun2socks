@@ -12,7 +12,9 @@ import (
 )
 
 func main() {
-	download("https://github.com/igoogolx/lux-rules/releases/download/v2.4.1/rules.tar.gz", filepath.Join("internal", "cfg", "distribution", "rule_engine", "rules.tar.gz"))
+	// Built-in rule files (proxy_all, custom_rules, bypass_except_proxy, bypass_all)
+	// are checked directly into internal/cfg/distribution/rule_engine/rules/ so
+	// upstream Chinese/GFW rule archives are never pulled into builds.
 	download("https://github.com/igoogolx/lux-client/releases/download/v1.20.0/dist-ui.tar.gz", filepath.Join("api", "routes", "dist.tar.gz"))
 }
 

@@ -165,7 +165,118 @@ func readFile() (*Config, error) {
 		log.Warnln("config: invalid mode %q, resetting to %s", c.Setting.Mode, fallbackMode)
 		c.Setting.Mode = fallbackMode
 	}
+	sanitizeLegacyChineseConfig(c)
 	return c, nil
+}
+
+func isLegacyChineseDNS(entry string) bool {
+	s := strings.TrimSpace(entry)
+	return strings.Contains(s, "114.114.114.114") ||
+		strings.Contains(s, "119.29.29.29") ||
+		strings.Contains(s, "223.5.5.5") ||
+		strings.Contains(s, "223.6.6.6")
+}
+
+func cleanDNSList(list []string, ensureSystemFirst bool, fallback []string) ([]string, bool) {
+	changed := false
+	cleaned := make([]string, 0, len(list))
+	seen := make(map[string]bool, len(list))
+	for _, item := range list {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" || isLegacyChineseDNS(trimmed) {
+			changed = true
+			continue
+		}
+		if !seen[trimmed] {
+			seen[trimmed] = true
+			cleaned = append(cleaned, trimmed)
+		}
+	}
+	if ensureSystemFirst {
+		if len(cleaned) == 0 {
+			cleaned = append([]string(nil), fallback...)
+			changed = true
+		} else if cleaned[0] != "system://auto" {
+			reordered := make([]string, 0, len(cleaned)+1)
+			reordered = append(reordered, "system://auto")
+			for _, s := range cleaned {
+				if s != "system://auto" {
+					reordered = append(reordered, s)
+				}
+			}
+			cleaned = reordered
+			changed = true
+		}
+	} else if len(cleaned) == 0 && len(fallback) > 0 {
+		cleaned = append([]string(nil), fallback...)
+		changed = true
+	}
+	if len(cleaned) != len(list) {
+		changed = true
+	}
+	return cleaned, changed
+}
+
+// sanitizeLegacyChineseConfig strips legacy Chinese DNS resolvers (114.114.114.114,
+// 119.29.29.29, etc.) and removed Chinese/GFW ruleset selections (bypass_cn,
+// proxy_gfw) so existing users upgrade cleanly without corporate DNS timeouts.
+func sanitizeLegacyChineseConfig(c *Config) bool {
+	changed := false
+	if boost, mod := cleanDNSList(c.Setting.Dns.Server.Boost, true, []string{"system://auto", "tcp://1.1.1.1:53", "tcp://8.8.8.8:53"}); mod {
+		c.Setting.Dns.Server.Boost = boost
+		changed = true
+	}
+	if local, mod := cleanDNSList(c.Setting.Dns.Server.Local, true, []string{"system://auto"}); mod {
+		c.Setting.Dns.Server.Local = local
+		changed = true
+	}
+	if remote, mod := cleanDNSList(c.Setting.Dns.Server.Remote, false, []string{"tcp://1.1.1.1:53", "tcp://8.8.8.8:53"}); mod {
+		c.Setting.Dns.Server.Remote = remote
+		changed = true
+	}
+
+	if c.Selected.Rule == "bypass_cn" || c.Selected.Rule == "proxy_gfw" {
+		if len(c.CustomizedRules) > 0 || len(c.Rules) > 0 {
+			c.Selected.Rule = "custom_rules"
+		} else {
+			c.Selected.Rule = "proxy_all"
+		}
+		changed = true
+	}
+	if c.SelectedRuleset == "bypass_cn" || c.SelectedRuleset == "proxy_gfw" {
+		c.SelectedRuleset = c.Selected.Rule
+		if c.SelectedRuleset == "" {
+			c.SelectedRuleset = "proxy_all"
+		}
+		changed = true
+	}
+	return changed
+}
+
+// MigrateLegacyChineseConfig persists the removal of legacy Chinese DNS servers
+// and removed Chinese/GFW rulesets from config.json on startup.
+func MigrateLegacyChineseConfig() error {
+	mux.Lock()
+	defer mux.Unlock()
+	if !fileExists(configFilePath.Load()) {
+		return nil
+	}
+	data, err := os.ReadFile(configFilePath.Load())
+	if err != nil {
+		return err
+	}
+	c := &Config{}
+	if err := json.Unmarshal(data, c); err != nil {
+		return nil
+	}
+	if !sanitizeLegacyChineseConfig(c) {
+		return nil
+	}
+	if err := writeFile(*c); err != nil {
+		return err
+	}
+	log.Infoln("%s", log.FormatLog(log.ConfigurationPrefix, "migrated legacy Chinese DNS/ruleset entries out of config.json"))
+	return nil
 }
 
 func writeFile(config Config) error {
@@ -241,6 +352,9 @@ func Init() {
 	// legacy Rules field is still intact, so the app stays usable.
 	if err := MigrateRules(); err != nil {
 		log.Warnln(log.FormatLog(log.ConfigurationPrefix, "failed to migrate rules: %v"), err)
+	}
+	if err := MigrateLegacyChineseConfig(); err != nil {
+		log.Warnln(log.FormatLog(log.ConfigurationPrefix, "failed to migrate legacy DNS/ruleset config: %v"), err)
 	}
 	if err := MigrateEncryptPasswords(); err != nil {
 		log.Warnln(log.FormatLog(log.ConfigurationPrefix, "failed to migrate passwords: %v"), err)

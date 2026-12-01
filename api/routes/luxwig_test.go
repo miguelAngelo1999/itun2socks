@@ -291,7 +291,7 @@ func TestLuxWig_MITMEndToEndH1H2AndWebSocket(t *testing.T) {
 	mitmEng.SetCATrusted(true)
 	mitmEng.UpdateConfig(mitm.Config{Enabled: true, Scope: "targeted", AutoSplice: true})
 	mitmEng.SetRootCAsFunc(func() *x509.CertPool { return originRoots })
-	re, _ := rule_engine.New("bypass_cn", nil)
+	re, _ := rule_engine.New("custom_rules", nil)
 	mitmEng.SetCallbacks(
 		func(ctx context.Context, meta *C.Metadata, policy constants.Policy) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "tcp", origin.Listener.Addr().String())
