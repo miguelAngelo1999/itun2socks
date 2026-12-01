@@ -1,11 +1,12 @@
 package blackbox
 
 import (
-	"net"
+	"context"
 	"net/http"
 	"sync"
 	"time"
 
+	"github.com/igoogolx/itun2socks/pkg/clash/component/dialer"
 	"github.com/igoogolx/itun2socks/pkg/log"
 )
 
@@ -15,11 +16,22 @@ var (
 	wasHealthy = true
 )
 
-// StartHealthCheck probes connectivity every interval. When the probe fails
-// twice in a row, it records a connectivity-lost event. When it recovers, it
-// records connectivity-restored. The probe bypasses the TUN (dials DIRECT) so
-// it tests the actual upstream path.
+// ProxyTargetResolver returns the currently active upstream proxy address
+// (host:port) and whether it uses SOCKS5 (where HTTP CONNECT is not applicable).
+// Returning an empty addr means direct internet mode.
+type ProxyTargetResolver func() (proxyAddr string, isSocks bool)
+
+// StartHealthCheck probes connectivity every interval using a fixed proxyAddr.
 func StartHealthCheck(interval time.Duration, proxyAddr string) {
+	StartHealthCheckDynamic(interval, func() (string, bool) {
+		return proxyAddr, false
+	})
+}
+
+// StartHealthCheckDynamic probes connectivity every interval, resolving the
+// active upstream proxy dynamically so switching proxies or using a PAC-only
+// proxy probes the real upstream instead of blindly dialing 8.8.8.8:53 direct.
+func StartHealthCheckDynamic(interval time.Duration, resolve ProxyTargetResolver) {
 	healthMu.Lock()
 	defer healthMu.Unlock()
 	if healthStop != nil {
@@ -37,7 +49,11 @@ func StartHealthCheck(interval time.Duration, proxyAddr string) {
 		for {
 			select {
 			case <-ticker.C:
-				ok := probeConnectivity(proxyAddr)
+				proxyAddr, isSocks := "", false
+				if resolve != nil {
+					proxyAddr, isSocks = resolve()
+				}
+				ok := probeConnectivity(proxyAddr, isSocks)
 				if ok {
 					if consecutiveFails >= 2 {
 						ConnectivityRestored()
@@ -48,7 +64,11 @@ func StartHealthCheck(interval time.Duration, proxyAddr string) {
 				} else {
 					consecutiveFails++
 					if consecutiveFails == 2 && wasHealthy {
-						ConnectivityLost("health probe failed 2x consecutively via " + proxyAddr)
+						target := proxyAddr
+						if target == "" {
+							target = "direct"
+						}
+						ConnectivityLost("health probe failed 2x consecutively via " + target)
 						wasHealthy = false
 					}
 				}
@@ -69,28 +89,42 @@ func StopHealthCheck() {
 	}
 }
 
-// probeConnectivity tries to reach a well-known host through the proxy.
-func probeConnectivity(proxyAddr string) bool {
+// probeConnectivity tries to reach the active proxy (or direct internet if none).
+func probeConnectivity(proxyAddr string, isSocks bool) bool {
 	if proxyAddr == "" {
-		// No proxy — try direct TCP to a DNS server
-		conn, err := net.DialTimeout("tcp", "8.8.8.8:53", 5*time.Second)
-		if err != nil {
-			return false
+		// Direct mode — check TCP connectivity via the physical default interface
+		// (avoiding looping through TUN or relying solely on port 53).
+		opts := []dialer.Option{dialer.WithInterface(""), dialer.WithMultiIfaceFallback(true)}
+		if defIface := dialer.DefaultInterface.Load(); defIface != "" {
+			opts = []dialer.Option{dialer.WithInterface(defIface)}
 		}
-		conn.Close()
-		return true
+		for _, target := range []string{"1.1.1.1:443", "8.8.8.8:53"} {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			conn, err := dialer.DialContext(ctx, "tcp", target, opts...)
+			cancel()
+			if err == nil {
+				_ = conn.Close()
+				return true
+			}
+		}
+		return false
 	}
 
-	// Try CONNECT through the proxy to a known host
-	conn, err := net.DialTimeout("tcp", proxyAddr, 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	conn, err := dialer.DialContext(ctx, "tcp", proxyAddr, dialer.WithInterface(""), dialer.WithMultiIfaceFallback(true))
+	cancel()
 	if err != nil {
 		return false
 	}
 	defer conn.Close()
 
-	// Send a minimal HTTP request to check auth is still valid
+	if isSocks {
+		return true
+	}
+
+	// Send a minimal HTTP CONNECT to verify the proxy responds cleanly.
 	req := "CONNECT www.google.com:443 HTTP/1.1\r\nHost: www.google.com:443\r\n\r\n"
-	conn.SetDeadline(time.Now().Add(8 * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(8 * time.Second))
 	if _, err := conn.Write([]byte(req)); err != nil {
 		return false
 	}
@@ -101,12 +135,13 @@ func probeConnectivity(proxyAddr string) bool {
 		return false
 	}
 
-	// 200 = tunnel established, 407 = proxy reachable (this probe intentionally
-	// sends no Proxy-Authorization header, so 407 must not invalidate saved creds).
+	// 200 = tunnel established, 407/403/405 = proxy is alive and answering
+	// (this probe intentionally sends no Proxy-Authorization header, so 407
+	// must not invalidate saved creds).
 	response := string(buf[:n])
 	if len(response) >= 12 {
 		code := response[9:12]
-		if code == "200" || code == "407" {
+		if code == "200" || code == "407" || code == "403" || code == "405" {
 			return true
 		}
 	}

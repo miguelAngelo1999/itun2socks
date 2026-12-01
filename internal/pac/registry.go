@@ -3,11 +3,25 @@ package pac
 import (
 	"fmt"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/igoogolx/itun2socks/pkg/log"
 )
+
+// NormalizePACURL trims whitespace and ensures a scheme (defaulting to http://)
+// when a user enters a bare host/path like "wpad/wpad.dat" or "10.60.0.1/proxy.pac".
+func NormalizePACURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if !strings.Contains(s, "://") {
+		s = "http://" + s
+	}
+	return s
+}
 
 // Registry holds a compiled PAC per proxy. Each proxy can declare its own PAC URL,
 // and routing consults it after a rule has chosen that proxy but before dialing.
@@ -60,9 +74,10 @@ func (r *Registry) Update(proxies []map[string]any, fetchProxy string) {
 	r.fetchProxy = fetchProxy
 	for _, p := range proxies {
 		id, _ := p["id"].(string)
-		pacUrl, _ := p["pacUrl"].(string)
+		pacUrlRaw, _ := p["pacUrl"].(string)
+		pacUrl := NormalizePACURL(pacUrlRaw)
 		server, _ := p["server"].(string)
-		pacOnly := server == ""
+		pacOnly := strings.TrimSpace(server) == ""
 		if id == "" || pacUrl == "" {
 			continue
 		}
@@ -239,6 +254,65 @@ func (r *Registry) ShouldDirect(proxyId, host string, port string, isTLS bool) b
 	url := fmt.Sprintf("%s://%s:%s/", scheme, host, port)
 	result, hasPAC := r.Eval(proxyId, url, host)
 	return hasPAC && result == "DIRECT"
+}
+
+// EnsureCompiled makes sure proxyId is registered with pacUrl and has a
+// compiled PAC ready for immediate evaluation (e.g. right after addProxy,
+// updateProxy, selectProxy, or before getProxyDelay). If already compiled for
+// the same URL, this is an O(1) lock-protected fast path with no network I/O.
+// If pacUrl is empty, any stale entry for proxyId is removed and false is returned.
+func (r *Registry) EnsureCompiled(proxyId, pacUrl string, pacOnly bool) bool {
+	if proxyId == "" {
+		return false
+	}
+	pacUrl = NormalizePACURL(pacUrl)
+	if pacUrl == "" {
+		r.Remove(proxyId)
+		return false
+	}
+
+	r.mu.Lock()
+	existing := r.entries[proxyId]
+	if existing != nil && existing.pacUrl == pacUrl && existing.compiled != nil {
+		existing.pacOnly = pacOnly
+		r.mu.Unlock()
+		return true
+	}
+	if existing == nil || existing.pacUrl != pacUrl {
+		r.entries[proxyId] = &entry{
+			proxyId: proxyId,
+			pacUrl:  pacUrl,
+			pacOnly: pacOnly,
+		}
+	} else {
+		existing.pacOnly = pacOnly
+	}
+	fetchProxy := r.fetchProxy
+	r.mu.Unlock()
+
+	compiled := fetchAndCompile(pacUrl, fetchProxy)
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if cur := r.entries[proxyId]; cur != nil && cur.pacUrl == pacUrl {
+		if compiled != nil {
+			cur.compiled = compiled
+			log.Infoln("[pac-registry] compiled PAC on demand for proxy %s from %s", proxyId, pacUrl)
+			return true
+		}
+		return cur.compiled != nil
+	}
+	return false
+}
+
+// Remove deletes any PAC registry entry for proxyId.
+func (r *Registry) Remove(proxyId string) {
+	if proxyId == "" {
+		return
+	}
+	r.mu.Lock()
+	delete(r.entries, proxyId)
+	r.mu.Unlock()
 }
 
 // RetryCompile performs a rate-limited on-demand fetch and compile for proxyId

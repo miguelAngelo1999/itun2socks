@@ -52,7 +52,6 @@ func (c *SystemProxyClient) Start() error {
 
 func (c *SystemProxyClient) Close() error {
 	pac.DefaultRegistry.StopRefreshLoop()
-	pac.DefaultRegistry.Clear()
 	statistic.DefaultManager.CloseAllConnections()
 
 	sysErr := sysproxy.Clear(c.activeInterface)

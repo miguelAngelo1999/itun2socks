@@ -115,9 +115,11 @@ func (c *TunClient) Close() error {
 	CloseUdpBlock()
 	CloseWfpBypass()
 
-	// Stop PAC refresh and clear the registry on disconnect.
+	// Stop PAC background refresh on disconnect, but keep compiled PAC entries
+	// in memory so in-flight shutdown traffic and disconnected proxy delay tests
+	// don't falsely fail with "no compiled PAC". Registry.Update synchronizes
+	// additions/removals on next start or proxy edit.
 	pac.DefaultRegistry.StopRefreshLoop()
-	pac.DefaultRegistry.Clear()
 	pac.SetExcludedTunIface("")
 	pac.SetLocalLookup(nil)
 	pac.SetIsBypassed(nil)

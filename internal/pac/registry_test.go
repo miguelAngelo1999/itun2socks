@@ -65,3 +65,41 @@ func TestRegistry_RetryCompile(t *testing.T) {
 		t.Fatalf("unexpected directive after RetryCompile: %q (hasPAC=%v)", dir, hasPAC)
 	}
 }
+
+func TestRegistry_EnsureCompiledAndNormalizePACURL(t *testing.T) {
+	if got := NormalizePACURL("  wpad/wpad.dat "); got != "http://wpad/wpad.dat" {
+		t.Fatalf("NormalizePACURL bare host: got %q", got)
+	}
+	if got := NormalizePACURL("https://pac.corp.local/proxy.pac"); got != "https://pac.corp.local/proxy.pac" {
+		t.Fatalf("NormalizePACURL https: got %q", got)
+	}
+	if got := NormalizePACURL("   "); got != "" {
+		t.Fatalf("NormalizePACURL blank: got %q", got)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`function FindProxyForURL(url, host) { return "PROXY 10.8.0.1:8082"; }`))
+	}))
+	defer srv.Close()
+
+	reg := NewRegistry()
+	// Unregistered proxy ID must compile immediately on demand.
+	if ok := reg.EnsureCompiled("brand-new-pac", srv.URL, true); !ok {
+		t.Fatalf("expected EnsureCompiled to register and compile brand-new proxy")
+	}
+	if !reg.IsPacOnly("brand-new-pac") {
+		t.Fatalf("expected pacOnly=true")
+	}
+	dir, hasPAC, timedOut := reg.EvalDirective("brand-new-pac", "https://www.google.com/", "www.google.com")
+	if !hasPAC || timedOut || dir != "PROXY 10.8.0.1:8082" {
+		t.Fatalf("unexpected directive: dir=%q hasPAC=%v timedOut=%v", dir, hasPAC, timedOut)
+	}
+
+	// Clearing pacUrl removes stale entry.
+	if ok := reg.EnsureCompiled("brand-new-pac", "", false); ok {
+		t.Fatalf("expected EnsureCompiled with empty pacUrl to return false")
+	}
+	if _, hasPAC, _ := reg.EvalDirective("brand-new-pac", "https://www.google.com/", "www.google.com"); hasPAC {
+		t.Fatalf("expected entry removed after empty pacUrl")
+	}
+}

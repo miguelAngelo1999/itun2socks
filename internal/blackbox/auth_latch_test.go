@@ -10,17 +10,20 @@ func TestAuthLatch_IgnoresTransientBlipsAndResetsOnSuccess(t *testing.T) {
 	ClearAuthLatch()
 	origNotify := NotifyAuthFailed
 	origThresh := authFailThreshold
+	origMinSpan := authFailMinSpan
 	origWin := authFailWindow
 	origProbe := authLatchProbeInterval
 	t.Cleanup(func() {
 		NotifyAuthFailed = origNotify
 		authFailThreshold = origThresh
+		authFailMinSpan = origMinSpan
 		authFailWindow = origWin
 		authLatchProbeInterval = origProbe
 		ClearAuthLatch()
 	})
 
 	authFailThreshold = 4
+	authFailMinSpan = 40 * time.Millisecond
 	authFailWindow = 5 * time.Second
 	authLatchProbeInterval = 50 * time.Millisecond
 
@@ -40,6 +43,16 @@ func TestAuthLatch_IgnoresTransientBlipsAndResetsOnSuccess(t *testing.T) {
 		}
 	}
 
+	// Even a 4+ parallel burst within < authFailMinSpan (Squid/AD blip) must not latch.
+	ReportAuthFailed("proxy.corp:8082")
+	ReportAuthFailed("proxy.corp:8082")
+	if IsAuthLatched() {
+		t.Fatalf("expected sub-span parallel 407 burst not to latch")
+	}
+	if notified.Load() != 0 {
+		t.Fatalf("expected zero notifications for sub-span burst, got %d", notified.Load())
+	}
+
 	// A single successful dial resets the streak completely.
 	ReportAuthSuccess()
 	for i := 0; i < 3; i++ {
@@ -49,7 +62,8 @@ func TestAuthLatch_IgnoresTransientBlipsAndResetsOnSuccess(t *testing.T) {
 		}
 	}
 
-	// 4th consecutive 407 latches and fires NotifyAuthFailed once.
+	// Wait for authFailMinSpan to elapse, then the 4th consecutive 407 latches once.
+	time.Sleep(50 * time.Millisecond)
 	ReportAuthFailed("proxy.corp:8082")
 	if notified.Load() != 1 {
 		t.Fatalf("expected 1 notification at threshold, got %d", notified.Load())

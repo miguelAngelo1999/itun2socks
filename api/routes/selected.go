@@ -2,14 +2,17 @@ package routes
 
 import (
 	"net/http"
+	"strings"
 	"sync"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/render"
+	"github.com/igoogolx/itun2socks/internal/blackbox"
 	configuration2 "github.com/igoogolx/itun2socks/internal/configuration"
 	"github.com/igoogolx/itun2socks/internal/conn"
 	"github.com/igoogolx/itun2socks/internal/executor"
 	"github.com/igoogolx/itun2socks/internal/manager"
+	"github.com/igoogolx/itun2socks/internal/pac"
 	"github.com/igoogolx/itun2socks/internal/tunnel/statistic"
 	"github.com/igoogolx/itun2socks/pkg/clash/adapter"
 	C "github.com/igoogolx/itun2socks/pkg/clash/constant"
@@ -79,10 +82,12 @@ func setProxySelectedId(w http.ResponseWriter, r *http.Request) {
 	started := selectedManagerIsStarted()
 	var parsedProxy C.Proxy
 	var resolvedId string
+	var rawProxy map[string]any
 	if started {
 		// Validate and parse before mutating config.json so invalid requests
 		// cannot leave config.json and the live dialer out of sync.
-		rawProxy, err := configuration2.GetProxy(proxySelectedId)
+		var err error
+		rawProxy, err = configuration2.GetProxy(proxySelectedId)
 		if err != nil {
 			render.Status(r, http.StatusBadRequest)
 			render.JSON(w, r, ErrBadRequest)
@@ -106,7 +111,15 @@ func setProxySelectedId(w http.ResponseWriter, r *http.Request) {
 		render.JSON(w, r, NewError(err.Error()))
 		return
 	}
+	blackbox.ClearAuthLatch()
 	if started {
+		// Make sure newly added or edited PAC proxies are compiled in the
+		// registry BEFORE swapping the live dialer so the first packets never
+		// hit "no compiled PAC for proxy".
+		if rawPac, _ := rawProxy["pacUrl"].(string); strings.TrimSpace(rawPac) != "" {
+			server, _ := rawProxy["server"].(string)
+			pac.DefaultRegistry.EnsureCompiled(resolvedId, rawPac, strings.TrimSpace(server) == "")
+		}
 		conn.UpdateProxyWithId(parsedProxy, resolvedId)
 	}
 

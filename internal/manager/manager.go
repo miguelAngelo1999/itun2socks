@@ -1,11 +1,16 @@
 package manager
 
 import (
+	"net"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/igoogolx/itun2socks/internal/blackbox"
+	"github.com/igoogolx/itun2socks/internal/configuration"
 	"github.com/igoogolx/itun2socks/internal/executor"
+	"github.com/igoogolx/itun2socks/internal/pac"
 	"github.com/igoogolx/itun2socks/pkg/log"
 	"github.com/igoogolx/itun2socks/pkg/sysproxy"
 )
@@ -54,9 +59,62 @@ func Start() error {
 	// CA) whenever the tunnel is up. System mode also does this via its own
 	// sysproxy.Set; this makes Mixed/TUN behave the same.
 	sysproxy.ExportCACertsAndSetEnv()
-	// Start a health check loop that probes every 30 seconds.
-	blackbox.StartHealthCheck(30*time.Second, "")
+	// Start a health check loop that probes the active proxy (or PAC upstream)
+	// every 30 seconds instead of blindly dialing 8.8.8.8:53 on corporate LANs.
+	blackbox.StartHealthCheckDynamic(30*time.Second, resolveActiveHealthProxy)
 	return nil
+}
+
+func resolveActiveHealthProxy() (string, bool) {
+	p, err := configuration.GetSelectedProxy()
+	if err != nil || p == nil {
+		return "", false
+	}
+	proxyType, _ := p["type"].(string)
+	if proxyType == "direct" {
+		return "", false
+	}
+	server := strings.TrimSpace(strVal(p["server"]))
+	if server != "" {
+		port := intVal(p["port"])
+		if port > 0 {
+			return net.JoinHostPort(server, strconv.Itoa(port)), proxyType == "socks5"
+		}
+	}
+	// PAC-only proxy: evaluate its PAC for a representative external site.
+	id := strings.TrimSpace(strVal(p["id"]))
+	if id != "" {
+		if directive, hasPAC, timedOut := pac.DefaultRegistry.EvalDirective(id, "https://www.google.com/", "www.google.com"); hasPAC && !timedOut {
+			for _, d := range pac.ParseDirectives(directive) {
+				if d.IsDirect() {
+					return "", false
+				}
+				if d.Host != "" && d.Port != "" {
+					return net.JoinHostPort(d.Host, d.Port), d.Scheme == "socks5"
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+func strVal(v any) string {
+	s, _ := v.(string)
+	return s
+}
+
+func intVal(v any) int {
+	switch x := v.(type) {
+	case int:
+		return x
+	case float64:
+		return int(x)
+	case string:
+		n, _ := strconv.Atoi(strings.TrimSpace(x))
+		return n
+	default:
+		return 0
+	}
 }
 
 func Close() error {

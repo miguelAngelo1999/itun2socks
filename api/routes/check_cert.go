@@ -252,6 +252,8 @@ func checkCert(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	req.Server = strings.TrimSpace(req.Server)
+	req.Username = strings.TrimSpace(req.Username)
 	if req.Server == "" || req.Port == 0 {
 		render.Status(r, http.StatusBadRequest)
 		render.JSON(w, r, NewError("server and port required"))
@@ -261,10 +263,10 @@ func checkCert(w http.ResponseWriter, r *http.Request) {
 	proxyAddr := fmt.Sprintf("%s:%d", req.Server, req.Port)
 
 	targets := []string{
-		"example.com:443",       // IANA reserved — almost always allowed
-		"1.1.1.1:443",           // Cloudflare IP — bypasses DNS, widely allowed
-		"www.google.com:443",    // common fallback
-		"www.microsoft.com:443", // another common fallback
+		"www.google.com:443",    // widely allowed even on strict corporate proxies
+		"www.microsoft.com:443", // widely allowed fallback
+		"example.com:443",       // IANA reserved fallback
+		"1.1.1.1:443",           // IP literal fallback (often blocked by policy, try last)
 	}
 
 	var lastErr string
@@ -280,8 +282,10 @@ func checkCert(w http.ResponseWriter, r *http.Request) {
 			lastErr = "connection failed"
 			continue
 		}
-		if result.Error != "" && (strings.Contains(result.Error, "407") || strings.Contains(result.Error, "403")) {
-			// Auth rejected — stop trying, credentials are wrong
+		if result.Error != "" && strings.Contains(result.Error, "407") {
+			// Proxy authentication rejected (HTTP 407) — stop trying, credentials are wrong.
+			// Note: HTTP 403 means a specific target host is blocked by policy, NOT bad
+			// credentials, so 403 must continue trying the remaining targets.
 			render.JSON(w, r, CertCheckResult{Error: result.Error})
 			return
 		}

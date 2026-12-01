@@ -1,7 +1,10 @@
 package routes
 
 import (
+	"bufio"
 	"context"
+	"encoding/base64"
+	"fmt"
 	"net"
 	"net/http"
 	neturl "net/url"
@@ -11,6 +14,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/render"
+	"github.com/igoogolx/itun2socks/internal/blackbox"
 	"github.com/igoogolx/itun2socks/internal/configuration"
 	"github.com/igoogolx/itun2socks/internal/conn"
 	"github.com/igoogolx/itun2socks/internal/constants"
@@ -66,6 +70,13 @@ func getPACUpstream(w http.ResponseWriter, r *http.Request) {
 		render.Status(r, http.StatusBadRequest)
 		render.JSON(w, r, ErrBadRequest)
 		return
+	}
+	if proxyOption, err := configuration.GetProxy(proxyId); err == nil {
+		server, _ := proxyOption["server"].(string)
+		pacUrl, _ := proxyOption["pacUrl"].(string)
+		if pacUrl != "" {
+			pac.DefaultRegistry.EnsureCompiled(proxyId, pacUrl, strings.TrimSpace(server) == "")
+		}
 	}
 	host := ""
 	if u, err := neturl.Parse(defaultDelayTestUrl); err == nil {
@@ -171,6 +182,12 @@ func getProxyDelay(w http.ResponseWriter, r *http.Request) {
 	if n, ok := proxyOption["name"].(string); ok {
 		proxyOption["name"] = strings.TrimSpace(n)
 	}
+	if rawPac, ok := proxyOption["pacUrl"].(string); ok && strings.TrimSpace(rawPac) != "" {
+		normalized := pac.NormalizePACURL(rawPac)
+		proxyOption["pacUrl"] = normalized
+		serverStr, _ := proxyOption["server"].(string)
+		pac.DefaultRegistry.EnsureCompiled(proxyId, normalized, serverStr == "")
+	}
 	p, err := adapter.ParseProxy(proxyOption)
 	if err != nil {
 		render.Status(r, http.StatusInternalServerError)
@@ -185,32 +202,68 @@ func getProxyDelay(w http.ResponseWriter, r *http.Request) {
 	// delay tests and live DIRECT traffic).
 	delay, _, err := p.URLTest(ctx, url, dialer.WithInterface(""), dialer.WithMultiIfaceFallback(true))
 	if err != nil {
-		// PAC-only proxies (empty server + pacUrl) route per connection through
-		// whatever upstream the PAC selects. A strict URLTest (HEAD through the
-		// corporate proxy, with its own TLS check) frequently "fails" even when
-		// real browsing works — producing a misleading red "failed" badge while
-		// traffic flows fine. For a PAC-only proxy, fall back to a plain TCP
-		// reachability probe of the upstream the PAC picks for the test URL. If
-		// that upstream is dialable, report the proxy as reachable (delay 0 =
-		// "up, latency not measured") instead of a hard failure.
 		errStr := err.Error()
 		isCertErr := strings.Contains(errStr, "x509") ||
 			strings.Contains(errStr, "certificate") ||
 			strings.Contains(errStr, "tls:")
+		isAuthErr := isProxyAuthFailure(errStr)
 		server, _ := proxyOption["server"].(string)
 		pacUrl, _ := proxyOption["pacUrl"].(string)
-		// Never mask a certificate error: the UI uses certError to offer the
-		// "Trust Certificate" prompt, and a reachable TCP port says nothing
-		// about whether the system trusts the proxy's bump CA.
-		if !isCertErr && server == "" && pacUrl != "" {
-			if ok := pacUpstreamReachable(proxyId, url); ok {
-				render.JSON(w, r, render.M{"delay": 0, "pacOnly": true})
-				return
+		username, _ := proxyOption["username"].(string)
+		password, _ := proxyOption["password"].(string)
+		proxyType, _ := proxyOption["type"].(string)
+
+		// Never mask a certificate error or an explicit authentication error (HTTP 407):
+		// the UI uses certError for "Trust Certificate" and authError for "Invalid username or password".
+		if !isCertErr && !isAuthErr {
+			if server == "" && pacUrl != "" {
+				// PAC-only proxy: verify the PAC-selected upstream with a real
+				// authenticated CONNECT probe so wrong credentials (407) are caught
+				// while proxies that reject HEAD www.google.com still report PAC OK.
+				reachable, authErr := pacUpstreamProbe(ctx, proxyId, url, username, password)
+				if authErr != "" {
+					render.JSON(w, r, render.M{
+						"delay":     -1,
+						"certError": false,
+						"authError": true,
+						"error":     authErr,
+					})
+					return
+				}
+				if reachable {
+					render.JSON(w, r, render.M{"delay": 0, "pacOnly": true})
+					return
+				}
+			} else if server != "" && proxyType == "http" && isPolicyBlockHTTPStatus(errStr) {
+				// Some corporate proxies block HEAD https://www.google.com with HTTP 403/405
+				// even when credentials are completely valid. Verify via CONNECT to fallback
+				// targets so valid proxies aren't falsely flagged as authError or unreachable.
+				port := proxyPortFromOption(proxyOption)
+				if port > 0 {
+					probeMs, ok, authErr := probeHTTPConnectAuth(ctx, net.JoinHostPort(server, strconv.Itoa(port)), username, password)
+					if authErr != "" {
+						render.JSON(w, r, render.M{
+							"delay":     -1,
+							"certError": false,
+							"authError": true,
+							"error":     authErr,
+						})
+						return
+					}
+					if ok {
+						proxyOption["delay"] = probeMs
+						_ = configuration.UpdateProxy(proxyId, proxyOption)
+						render.JSON(w, r, render.M{"delay": probeMs})
+						return
+					}
+				}
 			}
 		}
+
 		render.JSON(w, r, render.M{
 			"delay":     -1,
 			"certError": isCertErr,
+			"authError": isAuthErr,
 			"error":     errStr,
 		})
 		return
@@ -228,32 +281,134 @@ func getProxyDelay(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// pacUpstreamReachable evaluates a PAC-only proxy's PAC for the given test URL
-// and checks whether the upstream it selects is TCP-reachable. Used by the
-// delay test so a PAC-only proxy that genuinely works is not shown as "failed"
-// just because a strict URLTest HEAD didn't pass. Returns true when the PAC
-// says DIRECT (nothing to dial — the proxy intentionally bypasses that host) or
-// when the selected upstream accepts a TCP connection.
-func pacUpstreamReachable(proxyId, testURL string) bool {
+func isProxyAuthFailure(errStr string) bool {
+	lower := strings.ToLower(errStr)
+	return strings.Contains(errStr, "407") ||
+		strings.Contains(lower, "authentication required") ||
+		strings.Contains(lower, "need auth") ||
+		strings.Contains(lower, "proxy authentication") ||
+		strings.Contains(lower, "auth failed") ||
+		strings.Contains(lower, "rejected username/password") ||
+		strings.Contains(lower, "invalid credentials")
+}
+
+func isPolicyBlockHTTPStatus(errStr string) bool {
+	return strings.Contains(errStr, "HTTP 403") || strings.Contains(errStr, "HTTP 405")
+}
+
+func proxyPortFromOption(opt map[string]any) int {
+	switch v := opt["port"].(type) {
+	case int:
+		return v
+	case float64:
+		return int(v)
+	case string:
+		p, _ := strconv.Atoi(strings.TrimSpace(v))
+		return p
+	default:
+		return 0
+	}
+}
+
+// probeHTTPConnectAuth checks an HTTP proxy via CONNECT across representative
+// HTTPS targets using the provided credentials. Returns (latencyMs, ok, authErr):
+//   - HTTP 200 -> ok=true
+//   - HTTP 407 -> authErr non-empty (invalid credentials)
+//   - HTTP 403/405 across all targets -> proxy accepted credentials (no 407) and
+//     is reachable, just policy-blocking probe targets -> ok=true
+func probeHTTPConnectAuth(ctx context.Context, proxyAddr, username, password string) (int, bool, string) {
+	targets := []string{"www.microsoft.com:443", "example.com:443", "www.google.com:443"}
+	sawPolicyResponse := false
+	firstLatency := 0
+	for _, target := range targets {
+		start := time.Now()
+		dialCtx, dialCancel := context.WithTimeout(ctx, 4*time.Second)
+		c, err := dialer.DialContext(dialCtx, "tcp", proxyAddr, dialer.WithInterface(""), dialer.WithMultiIfaceFallback(true))
+		dialCancel()
+		if err != nil {
+			// TCP connect to proxy failed — no point trying other targets.
+			return 0, false, ""
+		}
+
+		req := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n", target, target)
+		if username != "" {
+			auth := base64.StdEncoding.EncodeToString([]byte(username + ":" + password))
+			req += "Proxy-Authorization: Basic " + auth + "\r\n"
+		}
+		req += "\r\n"
+
+		_ = c.SetDeadline(time.Now().Add(4 * time.Second))
+		if _, wErr := c.Write([]byte(req)); wErr != nil {
+			_ = c.Close()
+			continue
+		}
+		resp, rErr := http.ReadResponse(bufio.NewReader(c), nil)
+		_ = c.Close()
+		if rErr != nil {
+			continue
+		}
+		_ = resp.Body.Close()
+		lat := int(time.Since(start) / time.Millisecond)
+		if lat <= 0 {
+			lat = 1
+		}
+		if resp.StatusCode == http.StatusOK {
+			return lat, true, ""
+		}
+		if resp.StatusCode == http.StatusProxyAuthRequired {
+			return 0, false, fmt.Sprintf("upstream proxy %s authentication required (HTTP 407)", proxyAddr)
+		}
+		if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusMethodNotAllowed {
+			sawPolicyResponse = true
+			if firstLatency == 0 {
+				firstLatency = lat
+			}
+			continue
+		}
+	}
+	if sawPolicyResponse {
+		return firstLatency, true, ""
+	}
+	return 0, false, ""
+}
+
+// pacUpstreamProbe evaluates a PAC-only proxy's PAC for testURL and probes the
+// selected upstream(s) using the proxy's credentials so genuine 407 auth errors
+// are surfaced while working PAC proxies aren't falsely marked unreachable.
+func pacUpstreamProbe(ctx context.Context, proxyId, testURL, username, password string) (bool, string) {
 	host := ""
 	if u, err := neturl.Parse(testURL); err == nil {
 		host = u.Hostname()
 	}
 	directive, hasPAC, timedOut := pac.DefaultRegistry.EvalDirective(proxyId, testURL, host)
 	if !hasPAC || timedOut {
-		return false
+		return false, ""
 	}
+	var authErr string
 	for _, d := range pac.ParseDirectives(directive) {
 		if d.IsDirect() {
-			return true // PAC bypasses this host — not a proxy failure
+			return true, ""
 		}
-		c, err := net.DialTimeout("tcp", net.JoinHostPort(d.Host, d.Port), 4*time.Second)
+		addr := net.JoinHostPort(d.Host, d.Port)
+		if d.Scheme == "http" {
+			_, ok, aErr := probeHTTPConnectAuth(ctx, addr, username, password)
+			if ok {
+				return true, ""
+			}
+			if aErr != "" {
+				authErr = aErr
+			}
+			continue
+		}
+		dialCtx, dialCancel := context.WithTimeout(ctx, 4*time.Second)
+		c, err := dialer.DialContext(dialCtx, "tcp", addr, dialer.WithInterface(""), dialer.WithMultiIfaceFallback(true))
+		dialCancel()
 		if err == nil {
 			_ = c.Close()
-			return true
+			return true, ""
 		}
 	}
-	return false
+	return false, authErr
 }
 
 // getProxies returns all proxies with passwords STRIPPED for security.
@@ -352,12 +507,24 @@ func addProxy(w http.ResponseWriter, r *http.Request) {
 		render.JSON(w, r, ErrBadRequest)
 		return
 	}
+	if rawPac, ok := req["pacUrl"].(string); ok {
+		normalized := pac.NormalizePACURL(rawPac)
+		if normalized == "" {
+			delete(req, "pacUrl")
+		} else {
+			req["pacUrl"] = normalized
+		}
+	}
 	id, err := configuration.AddProxy(req)
 	if err != nil {
 		log.Warnln(log.FormatLog(log.HubPrefix, "fail to add proxy: %v"), err)
 		render.Status(r, http.StatusInternalServerError)
 		render.JSON(w, r, NewError(err.Error()))
 		return
+	}
+	if pacUrl, _ := req["pacUrl"].(string); pacUrl != "" {
+		server, _ := req["server"].(string)
+		go pac.DefaultRegistry.EnsureCompiled(id, pacUrl, strings.TrimSpace(server) == "")
 	}
 	render.JSON(w, r, render.M{"id": id})
 }
@@ -375,6 +542,9 @@ func deleteProxies(w http.ResponseWriter, r *http.Request) {
 		render.JSON(w, r, NewError(err.Error()))
 		return
 	}
+	for _, id := range req["ids"] {
+		pac.DefaultRegistry.Remove(id)
+	}
 	render.NoContent(w, r)
 }
 
@@ -385,16 +555,25 @@ func deleteAllProxies(w http.ResponseWriter, r *http.Request) {
 		render.JSON(w, r, NewError(err.Error()))
 		return
 	}
+	pac.DefaultRegistry.Clear()
 	render.NoContent(w, r)
 }
 
 func updateProxy(w http.ResponseWriter, r *http.Request) {
 	proxyId := chi.URLParam(r, "proxyId")
-	var req any
+	var req map[string]any
 	if err := render.DecodeJSON(r.Body, &req); err != nil {
 		render.Status(r, http.StatusBadRequest)
 		render.JSON(w, r, ErrBadRequest)
 		return
+	}
+	if rawPac, ok := req["pacUrl"].(string); ok {
+		normalized := pac.NormalizePACURL(rawPac)
+		if normalized == "" {
+			delete(req, "pacUrl")
+		} else {
+			req["pacUrl"] = normalized
+		}
 	}
 
 	// Auto stop/start if the manager is running (allows save while active)
@@ -403,7 +582,7 @@ func updateProxy(w http.ResponseWriter, r *http.Request) {
 		_ = manager.Close()
 	}
 
-	if err := configuration.UpdateProxy(proxyId, req.(map[string]any)); err != nil {
+	if err := configuration.UpdateProxy(proxyId, req); err != nil {
 		// Restart if we stopped
 		if wasRunning {
 			_ = manager.Start()
@@ -413,9 +592,19 @@ func updateProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Credentials or proxy config changed — clear any prior auth latch and
+	// synchronize the PAC registry immediately (even while disconnected).
+	blackbox.ClearAuthLatch()
+	pacUrl, _ := req["pacUrl"].(string)
+	server, _ := req["server"].(string)
+
 	// Restart if it was running
 	if wasRunning {
 		_ = manager.Start()
+	} else if pacUrl != "" {
+		go pac.DefaultRegistry.EnsureCompiled(proxyId, pacUrl, strings.TrimSpace(server) == "")
+	} else {
+		pac.DefaultRegistry.Remove(proxyId)
 	}
 
 	render.NoContent(w, r)

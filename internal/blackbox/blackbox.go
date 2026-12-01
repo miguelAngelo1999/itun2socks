@@ -149,14 +149,15 @@ func CredentialExpired(proxyIds []string) {
 // (blackbox must not import configuration/api).
 var NotifyAuthFailed func()
 
-// Auth-failure latch. Require multiple consecutive upstream 407 responses within
-// a short window (with zero successful proxy dials in between) before latching
-// and prompting the user to retype credentials — a single transient 407 from
-// corporate Squid/AD auth hiccups or connection reuse must never falsely blame
-// an unchanged password. Even once latched, permit periodic self-healing probe
-// dials so recovery clears the latch automatically.
+// Auth-failure latch. Require multiple consecutive upstream 407 responses
+// spanning at least authFailMinSpan (with zero successful proxy dials in
+// between) before latching and prompting the user to retype credentials — a
+// sub-second burst of parallel sockets hitting a corporate Squid/AD auth hiccup
+// must never falsely blame an unchanged password. Even once latched, permit
+// periodic self-healing probe dials so recovery clears the latch automatically.
 var (
 	authFailThreshold      = 4
+	authFailMinSpan        = 3 * time.Second
 	authFailWindow         = 30 * time.Second
 	authLatchProbeInterval = 15 * time.Second
 	authNotifyCooldown     = 30 * time.Second
@@ -195,10 +196,12 @@ func ReportAuthFailed(proxyAddr string) {
 		authFirstFailAt = now
 	}
 	authConsecutiveFails++
-	if authConsecutiveFails < authFailThreshold {
+	if authConsecutiveFails < authFailThreshold || now.Sub(authFirstFailAt) < authFailMinSpan {
 		fails := authConsecutiveFails
 		authLatchMu.Unlock()
-		Record("proxy-auth-blip", fmt.Sprintf("transient upstream 407 (%d/%d) from %s", fails, authFailThreshold, proxyAddr), nil)
+		if fails <= authFailThreshold {
+			Record("proxy-auth-blip", fmt.Sprintf("transient upstream 407 (%d/%d) from %s", fails, authFailThreshold, proxyAddr), nil)
+		}
 		return
 	}
 

@@ -26,6 +26,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/render"
+	"github.com/igoogolx/itun2socks/internal/blackbox"
 	"github.com/igoogolx/itun2socks/internal/cfg/distribution/rule_engine"
 	"github.com/igoogolx/itun2socks/internal/configuration"
 	"github.com/igoogolx/itun2socks/internal/conn"
@@ -33,6 +34,7 @@ import (
 	"github.com/igoogolx/itun2socks/internal/executor"
 	"github.com/igoogolx/itun2socks/internal/manager"
 	"github.com/igoogolx/itun2socks/internal/matcher"
+	"github.com/igoogolx/itun2socks/internal/pac"
 	"github.com/igoogolx/itun2socks/internal/tunnel/statistic"
 	"github.com/igoogolx/itun2socks/pkg/clash/adapter"
 	"github.com/igoogolx/itun2socks/pkg/log"
@@ -1558,6 +1560,11 @@ func defaultApplyCorporateMode(proxyID string, closeExisting bool) error {
 
 	if manager.GetIsStarted() {
 		id, _ := rawProxy["id"].(string)
+		if rawPac, _ := rawProxy["pacUrl"].(string); strings.TrimSpace(rawPac) != "" && id != "" {
+			server, _ := rawProxy["server"].(string)
+			pac.DefaultRegistry.EnsureCompiled(id, rawPac, strings.TrimSpace(server) == "")
+		}
+		blackbox.ClearAuthLatch()
 		conn.UpdateProxyWithId(proxy, id)
 		if _, err := executor.UpdateRule(); err != nil {
 			return err

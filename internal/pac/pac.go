@@ -233,6 +233,7 @@ func maskToCIDR(network, mask string) string {
 // Hostnames are resolved using goLookup (avoiding Fake-IP 198.18.x.x) and
 // dialed via dialer.DialContext with bypass awareness.
 func Fetch(pacURL string) (string, error) {
+	pacURL = NormalizePACURL(pacURL)
 	u, err := neturl.Parse(pacURL)
 	if err != nil {
 		return "", fmt.Errorf("parse %s: %w", pacURL, err)
@@ -269,19 +270,30 @@ func Fetch(pacURL string) (string, error) {
 			return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, network, net.JoinHostPort(host, port))
 		}
 
-		var opts []dialer.Option
 		defIface := dialer.DefaultInterface.Load()
+		targetAddr := net.JoinHostPort(targetHost, port)
 
-		// If target IP is bypassed from TUN (or TUN not active / in bypass CIDRs),
-		// WithInterface("") routes over LAN or VPN utun.
-		// If TUN is up and host is NOT bypassed and not private/VPN, bind defIface.
-		if !IsBypassed(targetIP) && !targetIP.IsPrivate() && defIface != "" {
-			opts = append(opts, dialer.WithInterface(defIface))
-		} else {
-			opts = append(opts, dialer.WithInterface(""))
+		// If TUN is active (defIface != "") and target IP is NOT in the active
+		// TUN bypass table:
+		//  - Public IPs MUST bind defIface to avoid looping back into TUN.
+		//  - Private/LAN IPs (e.g. a newly-configured http://10.60.0.1/wpad.dat
+		//    not yet in collectBypassCidrs) try defIface first with a short
+		//    bounded timeout so Windows Wintun / macOS utun AutoRoute cannot
+		//    capture lux_core's own PAC fetch, then fall back to unbound +
+		//    multi-interface (for VPN-only PAC servers on utun/secondary NICs).
+		if !IsBypassed(targetIP) && defIface != "" {
+			if !targetIP.IsPrivate() {
+				return dialer.DialContext(ctx, network, targetAddr, dialer.WithInterface(defIface))
+			}
+			ifaceCtx, ifaceCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+			c, err := dialer.DialContext(ifaceCtx, network, targetAddr, dialer.WithInterface(defIface))
+			ifaceCancel()
+			if err == nil {
+				return c, nil
+			}
 		}
 
-		return dialer.DialContext(ctx, network, net.JoinHostPort(targetHost, port), opts...)
+		return dialer.DialContext(ctx, network, targetAddr, dialer.WithInterface(""), dialer.WithMultiIfaceFallback(true))
 	}
 
 	client := &http.Client{

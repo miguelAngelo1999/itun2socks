@@ -16,6 +16,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/igoogolx/itun2socks/internal/configuration"
+	"github.com/igoogolx/itun2socks/internal/pac"
 	"github.com/igoogolx/itun2socks/pkg/clash/adapter"
 	"github.com/igoogolx/itun2socks/pkg/clash/component/dialer"
 )
@@ -253,5 +254,126 @@ func TestGetProxyDelayTimeoutAndConcurrentNoGlobalMutation(t *testing.T) {
 	}
 	if got := dialer.DefaultInterface.Load(); got != "nonexistent-iface0" {
 		t.Fatalf("DefaultInterface changed: got %q, want %q", got, "nonexistent-iface0")
+	}
+}
+
+func TestGetProxyDelay_PacOnlyAutoCompilesAndDistinguishesAuth(t *testing.T) {
+	// Mock target and auth-requiring tunnel proxy.
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	// Basic user:pass => dXNlcjpwYXNz
+	expectedAuth := "Basic dXNlcjpwYXNz"
+	authProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if r.Header.Get("Proxy-Authorization") != expectedAuth {
+			w.WriteHeader(http.StatusProxyAuthRequired)
+			return
+		}
+		dest, err := net.DialTimeout("tcp", r.Host, 2*time.Second)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		hj := w.(http.Hijacker)
+		clientConn, _, err := hj.Hijack()
+		if err != nil {
+			dest.Close()
+			return
+		}
+		_, _ = clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+		go func() {
+			defer dest.Close()
+			defer clientConn.Close()
+			_, _ = io.Copy(dest, clientConn)
+		}()
+		go func() {
+			defer dest.Close()
+			defer clientConn.Close()
+			_, _ = io.Copy(clientConn, dest)
+		}()
+	}))
+	defer authProxy.Close()
+
+	pacSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`function FindProxyForURL(url, host) { return "PROXY ` + authProxy.Listener.Addr().String() + `"; }`))
+	}))
+	defer pacSrv.Close()
+
+	// Start with a completely empty PAC registry (simulates freshly added proxy / disconnected mode).
+	pac.DefaultRegistry.Clear()
+	t.Cleanup(func() { pac.DefaultRegistry.Clear() })
+
+	tmpDir := t.TempDir()
+	configuration.SetConfigFilePath(filepath.Join(tmpDir, "config.json"))
+	cfg := configuration.Config{
+		Proxy: []map[string]any{
+			{
+				"id":       "pac-good-auth",
+				"name":     "PAC Good",
+				"type":     "http",
+				"server":   "",
+				"port":     0,
+				"pacUrl":   pacSrv.URL,
+				"username": "user",
+				"password": "pass",
+			},
+			{
+				"id":       "pac-bad-auth",
+				"name":     "PAC Bad",
+				"type":     "http",
+				"server":   "",
+				"port":     0,
+				"pacUrl":   pacSrv.URL,
+				"username": "user",
+				"password": "wrong",
+			},
+		},
+	}
+	if err := configuration.Write(cfg); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	prevTestURL := defaultDelayTestUrl
+	defaultDelayTestUrl = target.URL
+	t.Cleanup(func() { defaultDelayTestUrl = prevTestURL })
+
+	r := chi.NewRouter()
+	r.Get("/delay/{proxyId}", getProxyDelay)
+
+	// 1. Fresh PAC-only proxy with valid creds MUST auto-compile and succeed (not "no PAC available").
+	w1 := httptest.NewRecorder()
+	r.ServeHTTP(w1, httptest.NewRequest(http.MethodGet, "/delay/pac-good-auth", nil))
+	var res1 struct {
+		Delay     int    `json:"delay"`
+		AuthError bool   `json:"authError"`
+		Error     string `json:"error"`
+	}
+	if err := json.Unmarshal(w1.Body.Bytes(), &res1); err != nil {
+		t.Fatalf("unmarshal res1: %v", err)
+	}
+	if res1.Delay < 0 || res1.AuthError || res1.Error != "" {
+		t.Fatalf("expected fresh PAC proxy with valid creds to succeed, got %s", w1.Body.String())
+	}
+
+	// 2. Fresh PAC-only proxy with wrong creds MUST report authError=true (never mask 407 as PAC OK).
+	w2 := httptest.NewRecorder()
+	r.ServeHTTP(w2, httptest.NewRequest(http.MethodGet, "/delay/pac-bad-auth", nil))
+	var res2 struct {
+		Delay     int    `json:"delay"`
+		AuthError bool   `json:"authError"`
+		PacOnly   bool   `json:"pacOnly"`
+		Error     string `json:"error"`
+	}
+	if err := json.Unmarshal(w2.Body.Bytes(), &res2); err != nil {
+		t.Fatalf("unmarshal res2: %v", err)
+	}
+	if res2.Delay != -1 || !res2.AuthError || res2.PacOnly || !strings.Contains(res2.Error, "407") {
+		t.Fatalf("expected 407 authError without PAC OK masking, got %s", w2.Body.String())
 	}
 }

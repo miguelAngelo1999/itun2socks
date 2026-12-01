@@ -112,6 +112,9 @@ func detectProxies(w http.ResponseWriter, r *http.Request) {
 			if rules, err := pac.Parse(js); err == nil {
 				pacRuleCount = len(rules)
 			}
+			// Refresh cached myIpAddress() before evaluating the PAC so subnet-based
+			// FindProxyForURL rules pick the proxy for the current network, not a stale IP.
+			pac.RefreshMyIP()
 			extracted := pac.ExtractProxiesFromPAC(js)
 			for _, ep := range extracted {
 				proxies = append(proxies, DetectedProxy{
