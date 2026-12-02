@@ -10,11 +10,29 @@ import (
 	"github.com/igoogolx/itun2socks/internal/constants"
 	"github.com/igoogolx/itun2socks/internal/pac"
 	"github.com/igoogolx/itun2socks/pkg/log"
+	"go4.org/netipx"
 )
 
 var (
 	activeBypassMu       sync.RWMutex
 	activeBypassPrefixes []netip.Prefix
+
+	// Indirection hook so tests can deterministically inject active physical
+	// LAN subnets and default gateways (e.g. 10.60.0.0/23 + 10.60.0.1/32).
+	discoverLocalLanPrefixesFn = discoverLocalLanPrefixes
+
+	defaultUnconditionalLocalPrefixes = []netip.Prefix{
+		netip.MustParsePrefix("127.0.0.0/8"),
+		netip.MustParsePrefix("169.254.0.0/16"),
+		netip.MustParsePrefix("224.0.0.0/4"), // multicast
+		netip.MustParsePrefix("240.0.0.0/4"), // reserved + limited broadcast 255.255.255.255/32
+	}
+
+	defaultPrivateLanPrefixes = []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("192.168.0.0/16"),
+	}
 )
 
 func updateActiveBypassPrefixes(prefixes []netip.Prefix) {
@@ -72,26 +90,160 @@ func addHostToBypass(host string, excludes *[]netip.Prefix, seen map[netip.Prefi
 	}
 }
 
+// collectNonDirectBlockingCidrs returns explicit non-DIRECT IP-CIDR prefixes
+// from the user's effective rules (or legacy rules if un-migrated). These are
+// subtracted from the broad default RFC1918 bypass set so an explicit user rule
+// like IP-CIDR,10.99.0.0/16,PROXY or REJECT is still honored, while never
+// overriding the host's own physical LAN subnet, default gateway, or proxy IPs.
+func collectNonDirectBlockingCidrs(rawConfig configuration.Config, effective []configuration.RuleItem) []netip.Prefix {
+	var out []netip.Prefix
+	seen := make(map[netip.Prefix]bool)
+	add := func(raw string) {
+		if pfx, ok := parseNormalizedIPv4Prefix(raw); ok && !seen[pfx] {
+			seen[pfx] = true
+			out = append(out, pfx)
+		}
+	}
+
+	if isMigratedRuleStore(rawConfig) {
+		for _, r := range effective {
+			if r.Policy.Kind == configuration.PolicyKindDirect {
+				continue
+			}
+			for _, cond := range r.Conditions {
+				if strings.EqualFold(strings.TrimSpace(cond.Type), string(constants.RuleIpCidr)) {
+					add(cond.Value)
+				}
+			}
+		}
+		return out
+	}
+
+	for _, raw := range rawConfig.Rules {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || strings.HasPrefix(raw, "#") {
+			continue
+		}
+		parts := strings.Split(raw, ",")
+		if len(parts) < 3 || len(parts) > 4 {
+			continue
+		}
+		ruleType := strings.ToUpper(strings.TrimSpace(parts[0]))
+		payload := strings.TrimSpace(parts[1])
+		policy := strings.ToUpper(strings.TrimSpace(parts[2]))
+		if ruleType == string(constants.RuleIpCidr) && policy != string(constants.PolicyDirect) {
+			add(payload)
+		}
+	}
+	return out
+}
+
+// finalizeTunBypassPrefixes coalesces all bypass prefixes via netipx.IPSetBuilder
+// and unconditionally carves out Lux's own TUN /30 subnet (gateway + hijacked DNS)
+// and Fake-IP range so they always remain routed into utun0 on Windows and macOS.
+func finalizeTunBypassPrefixes(builder *netipx.IPSetBuilder) []netip.Prefix {
+	if tunPfx, err := netip.ParsePrefix(constants.TunGateway); err == nil {
+		builder.RemovePrefix(tunPfx.Masked())
+	}
+	if dnsAddr, err := netip.ParseAddr(constants.HijackedDns); err == nil && dnsAddr.Is4() {
+		builder.RemovePrefix(netip.PrefixFrom(dnsAddr, 32))
+	}
+	builder.RemovePrefix(rfc2544FakeIpPrefix)
+	if fakePfx, err := netip.ParsePrefix(constants.FakeIpRange); err == nil {
+		builder.RemovePrefix(fakePfx.Masked())
+	}
+	ipSet, err := builder.IPSet()
+	if err != nil {
+		log.Warnln(log.FormatLog(log.ExecutorPrefix, "bypass: failed to finalize prefix set: %v"), err)
+		return nil
+	}
+	return ipSet.Prefixes()
+}
+
+// formatPrefixSetKey builds a deterministic canonical key for a sorted prefix
+// slice so route refresh callbacks only invoke UpdateRouteOptions when the
+// effective bypass set actually changed.
+func formatPrefixSetKey(prefixes []netip.Prefix) string {
+	if len(prefixes) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for i, p := range prefixes {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(p.String())
+	}
+	return b.String()
+}
+
 // collectBypassCidrs gathers all IP prefixes that should bypass the TUN interface
 // entirely at the routing table level. Traffic to these IPs never enters userspace.
-//
-// Sources (in order):
-//  1. Explicit bypassCidrs from settings
-//  2. All configured proxy server IPs (resolved if hostnames)
-//  3. All PAC URL hosts from pac.DefaultRegistry
-//  4. All PAC-declared upstream hosts from pac.DefaultRegistry
-//  5. IP-CIDR rules with DIRECT policy from customized rules
 func collectBypassCidrs() []netip.Prefix {
-	var excludes []netip.Prefix
-	seen := make(map[netip.Prefix]bool)
+	return collectBypassCidrsForTun("")
+}
+
+// collectBypassCidrsForTun gathers all IPv4 prefixes excluded from TUN routing
+// for the given TUN device name.
+//
+// Sources:
+//  1. Built-in RFC1918 private LAN prefixes (10/8, 172.16/12, 192.168/16),
+//     respecting any explicit non-DIRECT custom IP-CIDR rules
+//  2. Unconditional local/safety prefixes (127/8, 169.254/16, 224/4, 255.255.255.255/32)
+//  3. Active physical interface local IPv4 subnets and default gateways (/32)
+//  4. Explicit bypassCidrs from settings
+//  5. All configured proxy server IPs (resolved if hostnames)
+//  6. All PAC URL hosts and PAC-declared upstream hosts from pac.DefaultRegistry
+//  7. Unscoped, unshadowed IP-CIDR,...,DIRECT rules from customized rules
+//
+// The resulting set is canonicalized and always carves out Lux's TUN /30
+// (10.255.0.0/30: gateway + hijacked DNS) and Fake-IP /15 (198.18.0.0/15).
+func collectBypassCidrsForTun(tunName string) []netip.Prefix {
+	var builder netipx.IPSetBuilder
 
 	rawConfig, err := configuration.Read()
 	if err != nil {
-		log.Warnln(log.FormatLog(log.ExecutorPrefix, "bypass: failed to read config: %v"), err)
-		return nil
+		log.Warnln(log.FormatLog(log.ExecutorPrefix, "bypass: failed to read config (keeping local LAN bypasses): %v"), err)
+		for _, pfx := range defaultPrivateLanPrefixes {
+			builder.AddPrefix(pfx)
+		}
+		for _, pfx := range defaultUnconditionalLocalPrefixes {
+			builder.AddPrefix(pfx)
+		}
+		for _, pfx := range discoverLocalLanPrefixesFn(tunName) {
+			builder.AddPrefix(pfx)
+		}
+		excludes := finalizeTunBypassPrefixes(&builder)
+		updateActiveBypassPrefixes(excludes)
+		return excludes
 	}
 
-	// 1. Explicit bypassCidrs from settings
+	effective := configuration.EffectiveRulesFrom(rawConfig)
+
+	// 1. Default RFC1918 private subnets, minus any explicit non-DIRECT IP-CIDR rules.
+	for _, pfx := range defaultPrivateLanPrefixes {
+		builder.AddPrefix(pfx)
+	}
+	for _, blocking := range collectNonDirectBlockingCidrs(rawConfig, effective) {
+		builder.RemovePrefix(blocking)
+	}
+
+	// 2. Unconditional local safety prefixes (loopback, link-local, multicast, broadcast).
+	for _, pfx := range defaultUnconditionalLocalPrefixes {
+		builder.AddPrefix(pfx)
+	}
+
+	// 3. Active physical interface subnets and default gateway /32s — never hijacked
+	// into utun0 even if a non-RFC1918 LAN or custom rule overlaps.
+	localLan := discoverLocalLanPrefixesFn(tunName)
+	for _, pfx := range localLan {
+		builder.AddPrefix(pfx)
+	}
+
+	var configured []netip.Prefix
+	seen := make(map[netip.Prefix]bool)
+
+	// 4. Explicit bypassCidrs from settings
 	for _, cidr := range rawConfig.Setting.BypassCidrs {
 		cidr = strings.TrimSpace(cidr)
 		if cidr == "" {
@@ -104,42 +256,48 @@ func collectBypassCidrs() []netip.Prefix {
 		}
 		if !seen[prefix] {
 			seen[prefix] = true
-			excludes = append(excludes, prefix)
+			configured = append(configured, prefix)
 		}
 	}
 
-	// 2. Auto-extract ALL proxy server IPs (resolve hostnames)
+	// 5. Auto-extract ALL proxy server IPs (resolve hostnames)
 	for _, p := range rawConfig.Proxy {
 		server, _ := p["server"].(string)
-		addHostToBypass(server, &excludes, seen)
+		addHostToBypass(server, &configured, seen)
 	}
 
-	// 3. Auto-extract PAC URL hosts
+	// 6. Auto-extract PAC URL hosts and PAC upstream hosts
 	for _, h := range pac.DefaultRegistry.GetPacHosts() {
-		addHostToBypass(h, &excludes, seen)
+		addHostToBypass(h, &configured, seen)
 	}
-
-	// 4. Auto-extract PAC upstream hosts
 	for _, h := range pac.DefaultRegistry.GetUpstreamHosts() {
-		addHostToBypass(h, &excludes, seen)
+		addHostToBypass(h, &configured, seen)
 	}
 
-	// 5. Extract unscoped, unshadowed IP-CIDR,x,DIRECT rules from the same
+	// 7. Extract unscoped, unshadowed IP-CIDR,x,DIRECT rules from the same
 	// config snapshot. Protocol-scoped rules (tcp/udp) MUST NOT be added to TUN
 	// route excludes because OS routing tables operate at L3 (all protocols) and
 	// would create a split-route blackhole for the other transport protocol.
-	effective := configuration.EffectiveRulesFrom(rawConfig)
 	for _, prefix := range collectDirectBypassCidrsFromRules(rawConfig, effective) {
 		if !seen[prefix] {
 			seen[prefix] = true
-			excludes = append(excludes, prefix)
+			configured = append(configured, prefix)
 		}
 	}
 
+	for _, pfx := range configured {
+		builder.AddPrefix(pfx)
+	}
+
+	excludes := finalizeTunBypassPrefixes(&builder)
 	updateActiveBypassPrefixes(excludes)
 
 	if len(excludes) > 0 {
-		log.Infoln(log.FormatLog(log.ExecutorPrefix, "bypass: %d prefixes excluded from TUN routing"), len(excludes))
+		log.Infoln(
+			log.FormatLog(log.ExecutorPrefix, "bypass: %d prefixes excluded from TUN routing (%d local LAN/gateway)"),
+			len(excludes),
+			len(localLan),
+		)
 	}
 
 	return excludes

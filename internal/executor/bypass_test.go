@@ -1,25 +1,44 @@
 package executor
 
 import (
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/igoogolx/itun2socks/internal/cfg"
+	cfgTun "github.com/igoogolx/itun2socks/internal/cfg/tun"
 	"github.com/igoogolx/itun2socks/internal/configuration"
 	"github.com/igoogolx/itun2socks/internal/constants"
 	"github.com/igoogolx/itun2socks/internal/pac"
+	sTun "github.com/sagernet/sing-tun"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
+func prefixesContainIP(prefixes []netip.Prefix, ipStr string) bool {
+	addr := netip.MustParseAddr(ipStr)
+	for _, p := range prefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
 func TestCollectBypassCidrs(t *testing.T) {
+	origDiscover := discoverLocalLanPrefixesFn
+	discoverLocalLanPrefixesFn = func(string) []netip.Prefix { return nil }
+	t.Cleanup(func() { discoverLocalLanPrefixesFn = origDiscover })
+
 	tmpDir := t.TempDir()
 	cfgPath := filepath.Join(tmpDir, "config.json")
 	content := `{
 		"setting": {
-			"bypassCidrs": ["10.0.0.0/8", "192.168.1.1"]
+			"bypassCidrs": ["10.0.0.0/8", "192.168.1.1", "203.0.113.0/24"]
 		},
 		"proxy": [
 			{"id": "proxy1", "server": "1.2.3.4"}
@@ -40,20 +59,23 @@ func TestCollectBypassCidrs(t *testing.T) {
 	configuration.SetConfigFilePath(cfgPath)
 
 	excludes := collectBypassCidrs()
-	var actual []string
-	for _, p := range excludes {
-		actual = append(actual, p.String())
-	}
-
-	assert.Contains(t, actual, "10.0.0.0/8")
-	assert.Contains(t, actual, "192.168.1.1/32")
-	assert.Contains(t, actual, "1.2.3.4/32")
-	assert.Contains(t, actual, "172.16.0.0/12")
-	assert.NotContains(t, actual, "8.8.8.8/32")
-	assert.NotContains(t, actual, "57.144.0.0/14")
+	assert.True(t, prefixesContainIP(excludes, "10.60.0.1"), "RFC1918 10/8 must be excluded")
+	assert.True(t, prefixesContainIP(excludes, "192.168.1.1"), "RFC1918 192.168/16 must be excluded")
+	assert.True(t, prefixesContainIP(excludes, "172.16.5.5"), "RFC1918 172.16/12 must be excluded")
+	assert.True(t, prefixesContainIP(excludes, "1.2.3.4"), "proxy server IP must be excluded")
+	assert.True(t, prefixesContainIP(excludes, "203.0.113.42"), "explicit bypassCidr must be excluded")
+	assert.False(t, prefixesContainIP(excludes, "10.255.0.1"), "TUN gateway must stay routed to utun0")
+	assert.False(t, prefixesContainIP(excludes, "10.255.0.2"), "HijackedDns must stay routed to utun0")
+	assert.False(t, prefixesContainIP(excludes, "198.18.0.1"), "Fake-IP must stay routed to utun0")
+	assert.False(t, prefixesContainIP(excludes, "8.8.8.8"), "PROXY IP must not be excluded")
+	assert.False(t, prefixesContainIP(excludes, "57.144.0.1"), "unrelated public IP must not be excluded")
 }
 
 func TestCollectBypassCidrs_DynamicPacUpstream(t *testing.T) {
+	origDiscover := discoverLocalLanPrefixesFn
+	discoverLocalLanPrefixesFn = func(string) []netip.Prefix { return nil }
+	t.Cleanup(func() { discoverLocalLanPrefixesFn = origDiscover })
+
 	pac.DefaultRegistry.Clear()
 	t.Cleanup(func() { pac.DefaultRegistry.Clear() })
 
@@ -62,7 +84,7 @@ func TestCollectBypassCidrs_DynamicPacUpstream(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`
 function FindProxyForURL(url, host) {
-    var ip = "10.99." + "88.77";
+    var ip = "198.51." + "100.77";
     return "PROXY " + ip + ":8082";
 }`))
 	}))
@@ -81,14 +103,14 @@ function FindProxyForURL(url, host) {
 	configuration.SetConfigFilePath(cfgPath)
 
 	excludes := collectBypassCidrs()
-	var actual []string
-	for _, p := range excludes {
-		actual = append(actual, p.String())
-	}
-	assert.Contains(t, actual, "10.99.88.77/32")
+	assert.True(t, prefixesContainIP(excludes, "198.51.100.77"), "dynamic PAC upstream must be excluded")
 }
 
 func TestCollectBypassCidrs_ProtocolScopedAndEffectiveRules(t *testing.T) {
+	origDiscover := discoverLocalLanPrefixesFn
+	discoverLocalLanPrefixesFn = func(string) []netip.Prefix { return nil }
+	t.Cleanup(func() { discoverLocalLanPrefixesFn = origDiscover })
+
 	tmpDir := t.TempDir()
 	cfgPath := filepath.Join(tmpDir, "config.json")
 	content := `{
@@ -102,7 +124,7 @@ func TestCollectBypassCidrs_ProtocolScopedAndEffectiveRules(t *testing.T) {
 			{
 				"id": "r1",
 				"groupId": "grp-on",
-				"conditions": [{"type": "IP-CIDR", "value": "172.20.0.0/16"}],
+				"conditions": [{"type": "IP-CIDR", "value": "203.0.113.0/24"}],
 				"policy": {"kind": "direct"},
 				"enabled": true,
 				"order": 0
@@ -128,7 +150,7 @@ func TestCollectBypassCidrs_ProtocolScopedAndEffectiveRules(t *testing.T) {
 			{
 				"id": "r4",
 				"groupId": "grp-on",
-				"conditions": [{"type": "IP-CIDR", "value": "10.99.0.0/16"}],
+				"conditions": [{"type": "IP-CIDR", "value": "198.51.100.0/24"}],
 				"policy": {"kind": "direct"},
 				"enabled": false,
 				"order": 3
@@ -136,7 +158,7 @@ func TestCollectBypassCidrs_ProtocolScopedAndEffectiveRules(t *testing.T) {
 			{
 				"id": "r5",
 				"groupId": "grp-off",
-				"conditions": [{"type": "IP-CIDR", "value": "10.88.0.0/16"}],
+				"conditions": [{"type": "IP-CIDR", "value": "192.0.2.0/24"}],
 				"policy": {"kind": "direct"},
 				"enabled": true,
 				"order": 0
@@ -145,7 +167,7 @@ func TestCollectBypassCidrs_ProtocolScopedAndEffectiveRules(t *testing.T) {
 				"id": "r6",
 				"groupId": "grp-on",
 				"conditions": [
-					{"type": "IP-CIDR", "value": "10.66.0.0/16"},
+					{"type": "IP-CIDR", "value": "203.0.114.0/24"},
 					{"type": "PROCESS", "value": "WhatsApp.Root.exe"}
 				],
 				"policy": {"kind": "direct"},
@@ -154,7 +176,7 @@ func TestCollectBypassCidrs_ProtocolScopedAndEffectiveRules(t *testing.T) {
 			}
 		],
 		"rules": [
-			"IP-CIDR,10.77.0.0/16,DIRECT"
+			"IP-CIDR,203.0.115.0/24,DIRECT"
 		]
 	}`
 	require.NoError(t, os.WriteFile(cfgPath, []byte(content), 0644))
@@ -164,18 +186,13 @@ func TestCollectBypassCidrs_ProtocolScopedAndEffectiveRules(t *testing.T) {
 	configuration.SetConfigFilePath(cfgPath)
 
 	excludes := collectBypassCidrs()
-	var actual []string
-	for _, p := range excludes {
-		actual = append(actual, p.String())
-	}
-
-	assert.Contains(t, actual, "172.20.0.0/16")
-	assert.NotContains(t, actual, "57.144.0.0/14", "UDP-scoped IP-CIDR must not become L3 route exclude")
-	assert.NotContains(t, actual, "157.240.0.0/16", "TCP-scoped IP-CIDR must not become L3 route exclude")
-	assert.NotContains(t, actual, "10.99.0.0/16", "disabled rule must be excluded")
-	assert.NotContains(t, actual, "10.88.0.0/16", "rule in disabled group must be excluded")
-	assert.NotContains(t, actual, "10.66.0.0/16", "compound rule must not be over-broadened at L3")
-	assert.NotContains(t, actual, "10.77.0.0/16", "legacy rules shadow must be ignored when customizedRules is populated")
+	assert.True(t, prefixesContainIP(excludes, "203.0.113.10"))
+	assert.False(t, prefixesContainIP(excludes, "57.144.0.1"), "UDP-scoped IP-CIDR must not become L3 route exclude")
+	assert.False(t, prefixesContainIP(excludes, "157.240.0.1"), "TCP-scoped IP-CIDR must not become L3 route exclude")
+	assert.False(t, prefixesContainIP(excludes, "198.51.100.1"), "disabled rule must be excluded")
+	assert.False(t, prefixesContainIP(excludes, "192.0.2.1"), "rule in disabled group must be excluded")
+	assert.False(t, prefixesContainIP(excludes, "203.0.114.1"), "compound rule must not be over-broadened at L3")
+	assert.False(t, prefixesContainIP(excludes, "203.0.115.1"), "legacy rules shadow must be ignored when customizedRules is populated")
 }
 
 func TestCollectBypassCidrs_LegacyProtocolScopedSkipped(t *testing.T) {
@@ -534,4 +551,214 @@ func TestCollectProcessBypasses_ShadowingAndMixedCaseNetwork(t *testing.T) {
 		{Process: "hybrid.exe", Protocol: constants.RuleProtocolUDP},
 		{Process: "mixedcase.exe", Protocol: constants.RuleProtocolTCP},
 	}, got)
+}
+
+func TestBuildAutoRouteRanges_PropulsaoLanAndGatewayNeverHijacked(t *testing.T) {
+	// Reproduce the exact Propulsão production scenario:
+	// Ethernet = 10.60.0.50/23, default gateway = 10.60.0.1,
+	// proxy servers on 10.60.0.254 and 10.8.0.1, empty bypassCidrs.
+	origDiscover := discoverLocalLanPrefixesFn
+	discoverLocalLanPrefixesFn = func(string) []netip.Prefix {
+		return []netip.Prefix{
+			netip.MustParsePrefix("10.60.0.0/23"),
+			netip.MustParsePrefix("10.60.0.1/32"),
+		}
+	}
+	t.Cleanup(func() { discoverLocalLanPrefixesFn = origDiscover })
+
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "config.json")
+	content := `{
+		"setting": {},
+		"proxy": [
+			{"id": "p-local", "server": "10.60.0.254"},
+			{"id": "p-house", "server": "10.8.0.1"}
+		],
+		"rules": []
+	}`
+	require.NoError(t, os.WriteFile(cfgPath, []byte(content), 0644))
+	origPath, _ := configuration.GetConfigFilePath()
+	t.Cleanup(func() { configuration.SetConfigFilePath(origPath) })
+	configuration.SetConfigFilePath(cfgPath)
+
+	excludes := collectBypassCidrsForTun("utun0")
+	opts := sTun.Options{
+		Name:                     "utun0",
+		Inet4Address:             []netip.Prefix{netip.MustParsePrefix(constants.TunGateway)},
+		AutoRoute:                true,
+		Inet4RouteExcludeAddress: excludes,
+	}
+
+	// Test both underNetworkExtension=false (Darwin sub-ranges) and true (0.0.0.0/0 like Windows).
+	for _, fullDefaultBase := range []bool{false, true} {
+		routes, err := opts.BuildAutoRouteRanges(fullDefaultBase)
+		require.NoError(t, err)
+
+		// Local LAN gateway, local hosts, house proxy, RFC1918, loopback, link-local,
+		// multicast, broadcast MUST NEVER be captured by any utun0 route.
+		for _, bypassedIP := range []string{
+			"10.60.0.1",       // Propulsão default gateway (suporte-remoto.exe :9876)
+			"10.60.0.50",      // Propulsão PC itself
+			"10.60.1.254",     // Propulsão /23 peer
+			"10.60.0.254",     // local proxy
+			"10.8.0.1",        // house proxy on remote 10/8 subnet
+			"172.16.0.1",      // RFC1918 172.16/12
+			"192.168.1.1",     // RFC1918 192.168/16
+			"169.254.10.20",   // link-local
+			"127.0.0.1",       // loopback
+			"224.0.0.251",     // mDNS multicast
+			"255.255.255.255", // limited broadcast
+		} {
+			assert.False(
+				t,
+				prefixesContainIP(routes, bypassedIP),
+				"fullDefaultBase=%v: utun0 route must NOT capture %s",
+				fullDefaultBase,
+				bypassedIP,
+			)
+		}
+
+		// TUN gateway, HijackedDns, Fake-IP, and public internet IPs MUST remain routed via utun0.
+		for _, tunIP := range []string{
+			"10.255.0.1",    // Lux TUN gateway
+			"10.255.0.2",    // Lux HijackedDns
+			"198.18.0.1",    // Fake-IP pool
+			"1.1.1.1",       // public internet
+			"8.8.8.8",       // public internet
+			"142.250.190.1", // public internet
+		} {
+			assert.True(
+				t,
+				prefixesContainIP(routes, tunIP),
+				"fullDefaultBase=%v: utun0 route MUST cover %s",
+				fullDefaultBase,
+				tunIP,
+			)
+		}
+	}
+
+	assert.True(t, IsBypassedFromTun(net.ParseIP("10.60.0.1")))
+	assert.True(t, IsBypassedFromTun(net.ParseIP("10.8.0.1")))
+	assert.False(t, IsBypassedFromTun(net.ParseIP("10.255.0.2")))
+}
+
+func TestBuildAutoRouteRanges_NonRFC1918LocalLanAndExplicitOverride(t *testing.T) {
+	origDiscover := discoverLocalLanPrefixesFn
+	discoverLocalLanPrefixesFn = func(string) []netip.Prefix {
+		return []netip.Prefix{
+			netip.MustParsePrefix("100.64.10.0/24"),
+			netip.MustParsePrefix("100.64.10.1/32"),
+			netip.MustParsePrefix("10.60.0.0/23"),
+			netip.MustParsePrefix("10.60.0.1/32"),
+		}
+	}
+	t.Cleanup(func() { discoverLocalLanPrefixesFn = origDiscover })
+
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "config.json")
+	content := `{
+		"setting": {},
+		"proxy": [],
+		"ruleGroups": [{"id": "g1", "name": "Custom", "enabled": true, "order": 0}],
+		"customizedRules": [
+			{
+				"id": "r-proxy-remote-priv",
+				"groupId": "g1",
+				"conditions": [{"type": "IP-CIDR", "value": "10.99.0.0/16"}],
+				"policy": {"kind": "selected"},
+				"enabled": true,
+				"order": 0
+			},
+			{
+				"id": "r-attempt-hijack-lan",
+				"groupId": "g1",
+				"conditions": [{"type": "IP-CIDR", "value": "10.60.0.0/23"}],
+				"policy": {"kind": "selected"},
+				"enabled": true,
+				"order": 1
+			}
+		]
+	}`
+	require.NoError(t, os.WriteFile(cfgPath, []byte(content), 0644))
+	origPath, _ := configuration.GetConfigFilePath()
+	t.Cleanup(func() { configuration.SetConfigFilePath(origPath) })
+	configuration.SetConfigFilePath(cfgPath)
+
+	excludes := collectBypassCidrsForTun("utun0")
+	opts := sTun.Options{
+		Name:                     "utun0",
+		Inet4Address:             []netip.Prefix{netip.MustParsePrefix(constants.TunGateway)},
+		AutoRoute:                true,
+		Inet4RouteExcludeAddress: excludes,
+	}
+	routes, err := opts.BuildAutoRouteRanges(true)
+	require.NoError(t, err)
+
+	// Non-RFC1918 physical LAN & gateway are excluded from utun0.
+	assert.False(t, prefixesContainIP(routes, "100.64.10.1"))
+	assert.False(t, prefixesContainIP(routes, "100.64.10.55"))
+	// Host's own physical LAN & gateway remain excluded even if a custom rule targets them.
+	assert.False(t, prefixesContainIP(routes, "10.60.0.1"))
+	assert.False(t, prefixesContainIP(routes, "10.60.0.50"))
+	// Remote private CIDR explicitly routed to PROXY IS sent into utun0 so the rule works.
+	assert.True(t, prefixesContainIP(routes, "10.99.0.5"))
+}
+
+type fakeRouteUpdatableTun struct {
+	sTun.Tun
+	updates []sTun.Options
+}
+
+func (f *fakeRouteUpdatableTun) UpdateRouteOptions(opts sTun.Options) error {
+	f.updates = append(f.updates, opts)
+	return nil
+}
+
+func TestTunClientRefreshRoutesOnNetworkChange(t *testing.T) {
+	origDiscover := discoverLocalLanPrefixesFn
+	currentLan := []netip.Prefix{
+		netip.MustParsePrefix("10.60.0.0/23"),
+		netip.MustParsePrefix("10.60.0.1/32"),
+	}
+	discoverLocalLanPrefixesFn = func(string) []netip.Prefix { return currentLan }
+	t.Cleanup(func() { discoverLocalLanPrefixesFn = origDiscover })
+
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "config.json")
+	require.NoError(t, os.WriteFile(cfgPath, []byte(`{"setting":{},"proxy":[],"rules":[]}`), 0644))
+	origPath, _ := configuration.GetConfigFilePath()
+	t.Cleanup(func() { configuration.SetConfigFilePath(origPath) })
+	configuration.SetConfigFilePath(cfgPath)
+
+	initialExcludes := collectBypassCidrsForTun("utun0")
+	fakeTun := &fakeRouteUpdatableTun{}
+	client := &TunClient{
+		tun:           fakeTun,
+		tunOptions:    sTun.Options{Name: "utun0", AutoRoute: true, Inet4RouteExcludeAddress: initialExcludes},
+		lastBypassKey: formatPrefixSetKey(initialExcludes),
+		config:        &cfg.Config{Device: &cfgTun.Config{Name: "utun0"}},
+	}
+
+	// 1. Unchanged network -> no redundant UpdateRouteOptions call.
+	client.refreshTunRoutes()
+	assert.Len(t, fakeTun.updates, 0)
+
+	// 2. Network switches to a non-RFC1918 subnet -> updates TUN routes cleanly.
+	currentLan = []netip.Prefix{
+		netip.MustParsePrefix("100.64.50.0/24"),
+		netip.MustParsePrefix("100.64.50.1/32"),
+	}
+	client.refreshTunRoutes()
+	require.Len(t, fakeTun.updates, 1)
+	assert.True(t, prefixesContainIP(fakeTun.updates[0].Inet4RouteExcludeAddress, "100.64.50.1"))
+
+	// 3. Repeated event on the same subnet -> no-op.
+	client.refreshTunRoutes()
+	assert.Len(t, fakeTun.updates, 1)
+
+	// 4. After close -> ignores late network callbacks.
+	client.closed = true
+	currentLan = []netip.Prefix{netip.MustParsePrefix("100.64.60.0/24")}
+	client.refreshTunRoutes()
+	assert.Len(t, fakeTun.updates, 1)
 }

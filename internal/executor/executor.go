@@ -182,15 +182,16 @@ func newTun(isLocalServerEnabled bool) (*TunClient, error) {
 	pac.SetIsBypassed(IsBypassedFromTun)
 	pac.DefaultRegistry.Update(rawConfig.Proxy, "")
 
+	bypassExcludes := collectBypassCidrsForTun(config.Device.Name)
 	tunOptions := sTun.Options{
-		Name:                    config.Device.Name,
-		MTU:                     uint32(config.Device.Mtu),
-		Inet4Address:            []netip.Prefix{config.Device.Gateway},
-		AutoRoute:               true,
+		Name:                     config.Device.Name,
+		MTU:                      uint32(config.Device.Mtu),
+		Inet4Address:             []netip.Prefix{config.Device.Gateway},
+		AutoRoute:                true,
 		StrictRoute:              false,
-		Inet4RouteExcludeAddress: collectBypassCidrs(),
-		Logger:                  logrus.StandardLogger(),
-		InterfaceMonitor:        network_iface.GetDefaultInterfaceMonitor(),
+		Inet4RouteExcludeAddress: bypassExcludes,
+		Logger:                   logrus.StandardLogger(),
+		InterfaceMonitor:         network_iface.GetDefaultInterfaceMonitor(),
 	}
 	tun, err := sTun.New(tunOptions)
 	if err != nil {
@@ -243,6 +244,8 @@ func newTun(isLocalServerEnabled bool) (*TunClient, error) {
 	return &TunClient{
 		stack:                stack,
 		tun:                  tun,
+		tunOptions:           tunOptions,
+		lastBypassKey:        formatPrefixSetKey(bypassExcludes),
 		localserver:          newLocalServer,
 		config:               config,
 		isLocalServerEnabled: isLocalServerEnabled,

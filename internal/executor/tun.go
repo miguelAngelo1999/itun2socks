@@ -13,9 +13,16 @@ import (
 	"github.com/igoogolx/itun2socks/internal/pac"
 	"github.com/igoogolx/itun2socks/internal/tunnel/statistic"
 	"github.com/igoogolx/itun2socks/pkg/clash/component/iface"
+	"github.com/igoogolx/itun2socks/pkg/log"
 	"github.com/igoogolx/itun2socks/pkg/network_iface"
 	sTun "github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing/common/control"
+	"github.com/sagernet/sing/common/x/list"
 )
+
+type routeUpdatableTun interface {
+	UpdateRouteOptions(sTun.Options) error
+}
 
 type DnsDetail struct {
 	Addresses []string `json:"addresses"`
@@ -35,6 +42,10 @@ type Detail struct {
 type TunClient struct {
 	sync.RWMutex
 	tun                  sTun.Tun
+	tunOptions           sTun.Options
+	lastBypassKey        string
+	routeCallback        *list.Element[sTun.DefaultInterfaceUpdateCallback]
+	closed               bool
 	stack                sTun.Stack
 	localserver          localserver.Listener
 	config               *cfg.Config
@@ -101,11 +112,62 @@ func (c *TunClient) Start() error {
 	// Start the PAC refresh loop so per-proxy PAC scripts stay current.
 	pac.DefaultRegistry.StartRefreshLoop(30*time.Minute, "")
 
+	// Re-apply TUN LAN/gateway bypass routes whenever the active network
+	// interface changes (e.g. Ethernet <-> Wi-Fi, DHCP subnet change, sleep/wake).
+	if mon := network_iface.GetDefaultInterfaceMonitor(); mon != nil {
+		c.Lock()
+		if !c.closed {
+			c.routeCallback = mon.RegisterCallback(func(_ *control.Interface, _ int) {
+				go c.refreshTunRoutes()
+			})
+		}
+		c.Unlock()
+	}
+
 	return nil
+}
+
+// refreshTunRoutes recomputes active LAN/gateway/RFC1918 bypass excludes and
+// updates TUN routes if the excluded prefix set changed.
+func (c *TunClient) refreshTunRoutes() {
+	c.Lock()
+	defer c.Unlock()
+	if c.closed || c.tun == nil || c.config == nil {
+		return
+	}
+	updatable, ok := c.tun.(routeUpdatableTun)
+	if !ok {
+		return
+	}
+	excludes := collectBypassCidrsForTun(c.config.Device.Name)
+	nextKey := formatPrefixSetKey(excludes)
+	if nextKey == c.lastBypassKey {
+		return
+	}
+	nextOpts := c.tunOptions
+	nextOpts.Inet4RouteExcludeAddress = excludes
+	if err := updatable.UpdateRouteOptions(nextOpts); err != nil {
+		log.Warnln(log.FormatLog(log.ExecutorPrefix, "bypass: failed to refresh TUN routes after network change: %v"), err)
+		return
+	}
+	c.tunOptions = nextOpts
+	c.lastBypassKey = nextKey
+	log.Infoln(log.FormatLog(log.ExecutorPrefix, "bypass: refreshed TUN routes after network change (%d excluded prefixes)"), len(excludes))
 }
 
 func (c *TunClient) Close() error {
 	var err error
+
+	c.Lock()
+	c.closed = true
+	cb := c.routeCallback
+	c.routeCallback = nil
+	c.Unlock()
+	if cb != nil {
+		if mon := network_iface.GetDefaultInterfaceMonitor(); mon != nil {
+			mon.UnregisterCallback(cb)
+		}
+	}
 
 	// Cancel any in-flight UDP probe and clean up WFP filters (Windows only — no-op on macOS).
 	if c.probeCancel != nil {
@@ -123,6 +185,7 @@ func (c *TunClient) Close() error {
 	pac.SetExcludedTunIface("")
 	pac.SetLocalLookup(nil)
 	pac.SetIsBypassed(nil)
+	updateActiveBypassPrefixes(nil)
 
 	if c.config.HijackDns.Enabled {
 		err := dns.Resume(c.config.HijackDns.NetworkService, c.config.HijackDns.AlwaysReset)
