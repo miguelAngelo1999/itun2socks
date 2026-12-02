@@ -228,7 +228,7 @@ func setEnvProxyPlatform(addr string) {
 		log.Infoln("[sysproxy] CA bundle env vars (%s) → %s", strings.Join(caBundleEnvVars, ", "), bundlePath)
 	}
 
-	broadcastEnvChange()
+	go broadcastEnvChange()
 	log.Infoln("[sysproxy] set env proxy to %s", url)
 }
 
@@ -252,7 +252,7 @@ func setNodeExtraCAPlatform() {
 			log.Debugln("[sysproxy] set %s: %v", key, err)
 		}
 	}
-	broadcastEnvChange()
+	go broadcastEnvChange()
 	log.Infoln("[sysproxy] CA bundle env vars (%s) → %s", strings.Join(caBundleEnvVars, ", "), bundlePath)
 }
 
@@ -268,7 +268,7 @@ func clearNodeExtraCAPlatform() {
 			log.Debugln("[sysproxy] delete %s: %v", key, err)
 		}
 	}
-	broadcastEnvChange()
+	go broadcastEnvChange()
 }
 
 // clearEnvProxyPlatform deletes the env vars set by setEnvProxyPlatform and
@@ -291,6 +291,6 @@ func clearEnvProxyPlatform() {
 		}
 	}
 
-	broadcastEnvChange()
+	go broadcastEnvChange()
 	log.Infoln("[sysproxy] cleared env proxy and CA trust vars")
 }

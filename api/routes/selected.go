@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/render"
@@ -77,7 +78,6 @@ func setProxySelectedId(w http.ResponseWriter, r *http.Request) {
 	proxySelectedId := req["id"]
 
 	selectedProxyMu.Lock()
-	defer selectedProxyMu.Unlock()
 
 	started := selectedManagerIsStarted()
 	var parsedProxy C.Proxy
@@ -89,12 +89,14 @@ func setProxySelectedId(w http.ResponseWriter, r *http.Request) {
 		var err error
 		rawProxy, err = configuration2.GetProxy(proxySelectedId)
 		if err != nil {
+			selectedProxyMu.Unlock()
 			render.Status(r, http.StatusBadRequest)
 			render.JSON(w, r, ErrBadRequest)
 			return
 		}
 		parsedProxy, err = adapter.ParseProxy(rawProxy)
 		if err != nil {
+			selectedProxyMu.Unlock()
 			render.Status(r, http.StatusBadRequest)
 			render.JSON(w, r, ErrBadRequest)
 			return
@@ -107,20 +109,29 @@ func setProxySelectedId(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := configuration2.SetSelectedId("proxy", proxySelectedId); err != nil {
+		selectedProxyMu.Unlock()
 		render.Status(r, http.StatusInternalServerError)
 		render.JSON(w, r, NewError(err.Error()))
 		return
 	}
 	blackbox.ClearAuthLatch()
+	var pacToCompile string
+	var pacOnly bool
 	if started {
-		// Make sure newly added or edited PAC proxies are compiled in the
-		// registry BEFORE swapping the live dialer so the first packets never
-		// hit "no compiled PAC for proxy".
 		if rawPac, _ := rawProxy["pacUrl"].(string); strings.TrimSpace(rawPac) != "" {
 			server, _ := rawProxy["server"].(string)
-			pac.DefaultRegistry.EnsureCompiled(resolvedId, rawPac, strings.TrimSpace(server) == "")
+			pacToCompile = rawPac
+			pacOnly = strings.TrimSpace(server) == ""
 		}
 		conn.UpdateProxyWithId(parsedProxy, resolvedId)
+	}
+	selectedProxyMu.Unlock()
+
+	// Compile the proxy's PAC outside selectedProxyMu with a short bounded
+	// timeout so an unreachable PAC server never serializes or stalls proxy
+	// selection requests (fast LAN PACs still compile before 204 returns).
+	if started && pacToCompile != "" {
+		pac.DefaultRegistry.EnsureCompiledWithTimeout(resolvedId, pacToCompile, pacOnly, 2500*time.Millisecond)
 	}
 
 	// Notify the auto-switch controller that the user made a manual selection.

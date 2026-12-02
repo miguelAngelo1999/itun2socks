@@ -123,3 +123,86 @@ func TestFetchDirectCA_Fallback9876(t *testing.T) {
 		t.Errorf("expected PEM block, got %s", string(pemBytes))
 	}
 }
+
+func TestParseCertificatesFromBytes_MultiCertBundleSelectsSelfSignedRoot(t *testing.T) {
+	// Generate a self-signed root CA and an intermediate CA signed by that root.
+	rootKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("gen root key: %v", err)
+	}
+	rootTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(10),
+		Subject:               pkix.Name{CommonName: "Corporate Root CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	rootDER, err := x509.CreateCertificate(rand.Reader, rootTmpl, rootTmpl, &rootKey.PublicKey, rootKey)
+	if err != nil {
+		t.Fatalf("create root: %v", err)
+	}
+	rootCert, err := x509.ParseCertificate(rootDER)
+	if err != nil {
+		t.Fatalf("parse root: %v", err)
+	}
+
+	interKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("gen inter key: %v", err)
+	}
+	interTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(11),
+		Subject:               pkix.Name{CommonName: "Corporate Intermediate CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	interDER, err := x509.CreateCertificate(rand.Reader, interTmpl, rootCert, &interKey.PublicKey, rootKey)
+	if err != nil {
+		t.Fatalf("create inter: %v", err)
+	}
+
+	// Put intermediate FIRST, root SECOND (typical server chain order).
+	bundle := append(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: interDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rootDER})...,
+	)
+
+	certs, canonical := parseCertificatesFromBytes(bundle)
+	if len(certs) != 2 {
+		t.Fatalf("expected 2 certs parsed from bundle, got %d", len(certs))
+	}
+	if strings.Count(string(canonical), "-----BEGIN CERTIFICATE-----") != 2 {
+		t.Fatalf("expected 2 PEM blocks in canonical output")
+	}
+	root := selectRootCA(certs)
+	if root == nil || root.Subject.CommonName != "Corporate Root CA" {
+		t.Fatalf("expected selectRootCA to pick 'Corporate Root CA', got %v", root)
+	}
+}
+
+func TestBuildVerifyRootPool_IncludesExtraRoots(t *testing.T) {
+	ca, caPEM, err := generateTestCACert("Dynamic Extra Root CA")
+	if err != nil {
+		t.Fatalf("generateTestCACert: %v", err)
+	}
+	// Reset extraRootsPEM cleanly on test end.
+	extraRootsMu.Lock()
+	orig := append([]byte(nil), extraRootsPEM...)
+	extraRootsMu.Unlock()
+	t.Cleanup(func() {
+		extraRootsMu.Lock()
+		extraRootsPEM = orig
+		extraRootsMu.Unlock()
+	})
+
+	AddExtraRoot(caPEM)
+	pool := buildVerifyRootPool()
+	if _, err := ca.Verify(x509.VerifyOptions{Roots: pool}); err != nil {
+		t.Fatalf("expected CA added via AddExtraRoot to verify against buildVerifyRootPool: %v", err)
+	}
+}

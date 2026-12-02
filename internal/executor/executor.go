@@ -110,9 +110,6 @@ func updateNamedProxies() {
 	conn.UpdateNamedProxies(byId)
 	log.Infoln(log.FormatLog(log.ExecutorPrefix, "registered %d named proxies"), len(byId))
 
-	// Populate the per-proxy PAC registry from any proxy that declares a pacUrl.
-	pac.DefaultRegistry.Update(rawConfig.Proxy, "")
-
 	// Store the selected proxy id so the PAC hook in NewTcpConn can look up its
 	// PAC even when the policy is the generic PolicyProxy constant.
 	conn.UpdateSelectedProxyId(rawConfig.Selected.Proxy)
@@ -180,7 +177,7 @@ func newTun(isLocalServerEnabled bool) (*TunClient, error) {
 	// can dial immediately if it needs to resolve PAC URL hosts (e.g. wpad).
 	conn.UpdateProxy(config.Proxy)
 	pac.SetIsBypassed(IsBypassedFromTun)
-	pac.DefaultRegistry.Update(rawConfig.Proxy, "")
+	pac.DefaultRegistry.UpdateWithPriority(rawConfig.Proxy, rawConfig.Selected.Proxy, "")
 
 	bypassExcludes := collectBypassCidrsForTun(config.Device.Name)
 	tunOptions := sTun.Options{
@@ -260,7 +257,7 @@ func newSysProxy() (*SystemProxyClient, error) {
 
 	rawConfig, err := configuration.Read()
 	if err == nil {
-		pac.DefaultRegistry.Update(rawConfig.Proxy, "")
+		pac.DefaultRegistry.UpdateWithPriority(rawConfig.Proxy, rawConfig.Selected.Proxy, "")
 	}
 
 	tunnel.UpdateShouldFindProcess(false)

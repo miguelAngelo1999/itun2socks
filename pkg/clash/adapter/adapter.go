@@ -2,12 +2,15 @@ package adapter
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
 	"net/url"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/igoogolx/itun2socks/pkg/clash/common/queue"
@@ -16,6 +19,31 @@ import (
 
 	"go.uber.org/atomic"
 )
+
+var (
+	urlTestRootCAsMu       sync.RWMutex
+	urlTestRootCAsProvider func() *x509.CertPool
+)
+
+// SetURLTestRootCAsProvider registers a callback returning a CertPool that
+// combines OS system roots with dynamically installed corporate/upstream CAs
+// so URLTest recognizes newly trusted proxy certificates immediately without
+// restarting the process.
+func SetURLTestRootCAsProvider(fn func() *x509.CertPool) {
+	urlTestRootCAsMu.Lock()
+	urlTestRootCAsProvider = fn
+	urlTestRootCAsMu.Unlock()
+}
+
+func getURLTestRootCAs() *x509.CertPool {
+	urlTestRootCAsMu.RLock()
+	fn := urlTestRootCAsProvider
+	urlTestRootCAsMu.RUnlock()
+	if fn == nil {
+		return nil
+	}
+	return fn()
+}
 
 type Proxy struct {
 	C.ProxyAdapter
@@ -135,10 +163,16 @@ func (p *Proxy) URLTest(ctx context.Context, url string, opts ...dialer.Option) 
 	}
 	req = req.WithContext(ctx)
 
+	var tlsCfg *tls.Config
+	if rootCAs := getURLTestRootCAs(); rootCAs != nil {
+		tlsCfg = &tls.Config{RootCAs: rootCAs}
+	}
+
 	transport := &http.Transport{
 		Dial: func(string, string) (net.Conn, error) {
 			return instance, nil
 		},
+		TLSClientConfig: tlsCfg,
 		// from http.DefaultTransport
 		MaxIdleConns:          100,
 		IdleConnTimeout:       90 * time.Second,

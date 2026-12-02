@@ -46,7 +46,10 @@ type entry struct {
 	retrying  bool
 }
 
-const retryCompileCooldown = 5 * time.Second
+const (
+	retryCompileCooldown = 5 * time.Second
+	registryFetchTimeout = 4 * time.Second
+)
 
 // DefaultRegistry is the process-wide PAC registry, populated on manager start.
 var DefaultRegistry = NewRegistry()
@@ -59,8 +62,21 @@ func NewRegistry() *Registry {
 
 // Update synchronises the registry with the current proxy list. Proxies without
 // a pacUrl are removed (no PAC = all traffic goes through the proxy). New or
-// changed URLs are fetched and compiled without holding the registry lock.
+// changed URLs are fetched and compiled concurrently without holding the lock.
 func (r *Registry) Update(proxies []map[string]any, fetchProxy string) {
+	r.updateInternal(proxies, "", fetchProxy, true)
+}
+
+// UpdateWithPriority synchronises the registry with the current proxy list.
+// When selectedProxyId is non-empty, only that proxy's PAC fetch is awaited
+// synchronously (bounded by registryFetchTimeout) so unreachable PAC URLs on
+// inactive/other-office proxies can never stall manager startup. Non-selected
+// proxies finish compiling concurrently in the background.
+func (r *Registry) UpdateWithPriority(proxies []map[string]any, selectedProxyId, fetchProxy string) {
+	r.updateInternal(proxies, selectedProxyId, fetchProxy, false)
+}
+
+func (r *Registry) updateInternal(proxies []map[string]any, selectedProxyId, fetchProxy string, waitAll bool) {
 	type toFetch struct {
 		id      string
 		pacUrl  string
@@ -90,6 +106,18 @@ func (r *Registry) Update(proxies []map[string]any, fetchProxy string) {
 			continue
 		}
 
+		// Register entry immediately so GetPacHosts() and retry loops see it
+		// even while the async fetch is still running.
+		if existing == nil || existing.pacUrl != pacUrl {
+			r.entries[id] = &entry{
+				proxyId: id,
+				pacUrl:  pacUrl,
+				pacOnly: pacOnly,
+			}
+		} else {
+			existing.pacOnly = pacOnly
+		}
+
 		needed = append(needed, toFetch{id: id, pacUrl: pacUrl, pacOnly: pacOnly})
 	}
 
@@ -101,42 +129,35 @@ func (r *Registry) Update(proxies []map[string]any, fetchProxy string) {
 	}
 	r.mu.Unlock()
 
-	// Fetch and compile outside lock to avoid blocking readers during network I/O
-	type fetchResult struct {
-		id       string
-		pacUrl   string
-		pacOnly  bool
-		compiled *CompiledPAC
-	}
-	results := make([]fetchResult, 0, len(needed))
-	for _, item := range needed {
-		compiled := fetchAndCompile(item.pacUrl, fetchProxy)
-		results = append(results, fetchResult{
-			id:       item.id,
-			pacUrl:   item.pacUrl,
-			pacOnly:  item.pacOnly,
-			compiled: compiled,
-		})
+	if len(needed) == 0 {
+		return
 	}
 
-	// Re-lock to apply compiled entries
-	r.mu.Lock()
-	for _, res := range results {
-		if seen[res.id] {
-			r.entries[res.id] = &entry{
-				proxyId:  res.id,
-				pacUrl:   res.pacUrl,
-				pacOnly:  res.pacOnly,
-				compiled: res.compiled,
-			}
-			if res.compiled != nil {
-				log.Infoln("[pac-registry] compiled PAC for proxy %s from %s", res.id, res.pacUrl)
-			} else {
-				log.Warnln("[pac-registry] failed to compile PAC for proxy %s from %s", res.id, res.pacUrl)
-			}
+	var waitWG sync.WaitGroup
+	for _, item := range needed {
+		item := item
+		shouldWait := waitAll || (selectedProxyId != "" && item.id == selectedProxyId)
+		if shouldWait {
+			waitWG.Add(1)
 		}
+		go func() {
+			if shouldWait {
+				defer waitWG.Done()
+			}
+			compiled := fetchAndCompileWithTimeout(item.pacUrl, fetchProxy, registryFetchTimeout)
+			r.mu.Lock()
+			if cur, ok := r.entries[item.id]; ok && cur.pacUrl == item.pacUrl {
+				if compiled != nil {
+					cur.compiled = compiled
+					log.Infoln("[pac-registry] compiled PAC for proxy %s from %s", item.id, item.pacUrl)
+				} else if cur.compiled == nil {
+					log.Warnln("[pac-registry] failed to compile PAC for proxy %s from %s", item.id, item.pacUrl)
+				}
+			}
+			r.mu.Unlock()
+		}()
 	}
-	r.mu.Unlock()
+	waitWG.Wait()
 }
 
 // GetPacHosts returns unique hostnames of all registered PAC URLs.
@@ -288,6 +309,12 @@ func (r *Registry) ShouldDirect(proxyId, host string, port string, isTLS bool) b
 // the same URL, this is an O(1) lock-protected fast path with no network I/O.
 // If pacUrl is empty, any stale entry for proxyId is removed and false is returned.
 func (r *Registry) EnsureCompiled(proxyId, pacUrl string, pacOnly bool) bool {
+	return r.EnsureCompiledWithTimeout(proxyId, pacUrl, pacOnly, registryFetchTimeout)
+}
+
+// EnsureCompiledWithTimeout behaves like EnsureCompiled with a custom upper-bound
+// fetch timeout, deduplicating concurrent fetches for the same proxyId.
+func (r *Registry) EnsureCompiledWithTimeout(proxyId, pacUrl string, pacOnly bool, timeout time.Duration) bool {
 	if proxyId == "" {
 		return false
 	}
@@ -304,23 +331,32 @@ func (r *Registry) EnsureCompiled(proxyId, pacUrl string, pacOnly bool) bool {
 		r.mu.Unlock()
 		return true
 	}
+	if existing != nil && existing.pacUrl == pacUrl && existing.retrying {
+		existing.pacOnly = pacOnly
+		r.mu.Unlock()
+		return false
+	}
 	if existing == nil || existing.pacUrl != pacUrl {
-		r.entries[proxyId] = &entry{
+		existing = &entry{
 			proxyId: proxyId,
 			pacUrl:  pacUrl,
 			pacOnly: pacOnly,
 		}
+		r.entries[proxyId] = existing
 	} else {
 		existing.pacOnly = pacOnly
 	}
+	existing.retrying = true
+	existing.lastRetry = time.Now()
 	fetchProxy := r.fetchProxy
 	r.mu.Unlock()
 
-	compiled := fetchAndCompile(pacUrl, fetchProxy)
+	compiled := fetchAndCompileWithTimeout(pacUrl, fetchProxy, timeout)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if cur := r.entries[proxyId]; cur != nil && cur.pacUrl == pacUrl {
+		cur.retrying = false
 		if compiled != nil {
 			cur.compiled = compiled
 			log.Infoln("[pac-registry] compiled PAC on demand for proxy %s from %s", proxyId, pacUrl)
@@ -512,7 +548,11 @@ func (r *Registry) refreshEntries(fetchProxy string, onlyUncompiled bool) {
 
 // fetchAndCompile downloads and compiles a PAC script. Returns nil on failure.
 func fetchAndCompile(pacURL, fetchProxy string) *CompiledPAC {
-	js, err := FetchViaProxy(pacURL, fetchProxy)
+	return fetchAndCompileWithTimeout(pacURL, fetchProxy, registryFetchTimeout)
+}
+
+func fetchAndCompileWithTimeout(pacURL, fetchProxy string, timeout time.Duration) *CompiledPAC {
+	js, err := FetchWithTimeout(pacURL, timeout)
 	if err != nil {
 		log.Debugln("[pac-registry] fetch %s failed: %v", pacURL, err)
 		return nil

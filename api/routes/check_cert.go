@@ -15,9 +15,7 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -25,11 +23,15 @@ import (
 	"unicode/utf8"
 
 	"github.com/go-chi/render"
-	"github.com/igoogolx/itun2socks/internal/constants"
 	"github.com/igoogolx/itun2socks/internal/pac"
+	"github.com/igoogolx/itun2socks/pkg/clash/adapter"
 	"github.com/igoogolx/itun2socks/pkg/clash/component/dialer"
 	"github.com/igoogolx/itun2socks/pkg/log"
 )
+
+func init() {
+	adapter.SetURLTestRootCAsProvider(buildVerifyRootPool)
+}
 
 var (
 	extraRootsMu  sync.RWMutex
@@ -124,28 +126,70 @@ func isCertInSystemStore(cert *x509.Certificate) bool {
 	return false
 }
 
+// parseCertificatesFromBytes decodes one or more X.509 certificates from PEM or
+// raw DER bytes and returns the parsed certificates along with canonical PEM.
+func parseCertificatesFromBytes(body []byte) ([]*x509.Certificate, []byte) {
+	var certs []*x509.Certificate
+	var pemBytes []byte
+	rest := body
+	for {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		if block.Type == "CERTIFICATE" {
+			c, err := x509.ParseCertificate(block.Bytes)
+			if err == nil {
+				certs = append(certs, c)
+				pemBytes = append(pemBytes, pem.EncodeToMemory(block)...)
+			}
+		}
+	}
+
+	if len(certs) == 0 {
+		if parsed, err := x509.ParseCertificates(body); err == nil && len(parsed) > 0 {
+			certs = parsed
+			for _, c := range certs {
+				pemBytes = append(pemBytes, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})...)
+			}
+		}
+	}
+	return certs, pemBytes
+}
+
+// selectRootCA picks the self-signed root CA from a certificate bundle, falling
+// back to any CA certificate and finally the last certificate in the chain.
+func selectRootCA(certs []*x509.Certificate) *x509.Certificate {
+	if len(certs) == 0 {
+		return nil
+	}
+	for _, c := range certs {
+		if c.CheckSignatureFrom(c) == nil {
+			return c
+		}
+	}
+	for _, c := range certs {
+		if c.IsCA {
+			return c
+		}
+	}
+	return certs[len(certs)-1]
+}
+
 // fetchDirectCA fetches the CA certificate directly from the upstream proxy host
 // via plain HTTP, explicitly disabling any HTTP proxy to prevent chicken-and-egg interception.
-// Primary: http://<proxy_host>/root-ca
-// Fallback: http://<proxy_host>:9876/download/cas (proxy-worker API)
+// Candidate endpoints are probed in parallel with a tight timeout so an unreachable
+// port 80 never delays fallback to :9876/download/cas:
+//   - http://<proxy_host>/root-ca
+//   - http://<proxy_host>:<port>/root-ca (when a custom port is provided)
+//   - http://<proxy_host>:9876/download/cas (proxy-worker API)
 func fetchDirectCA(proxyHost string) (*x509.Certificate, []byte, error) {
 	host := proxyHost
 	port := ""
 	if h, p, err := net.SplitHostPort(proxyHost); err == nil {
 		host = h
 		port = p
-	}
-
-	client := &http.Client{
-		Transport: &http.Transport{
-			Proxy: nil, // NEVER use proxy for CA retrieval
-			DialContext: (&net.Dialer{
-				Timeout: 5 * time.Second,
-			}).DialContext,
-			ResponseHeaderTimeout: 5 * time.Second,
-			DisableKeepAlives:     true,
-		},
-		Timeout: 8 * time.Second,
 	}
 
 	urls := []string{
@@ -156,77 +200,94 @@ func fetchDirectCA(proxyHost string) (*x509.Certificate, []byte, error) {
 	}
 	urls = append(urls, fmt.Sprintf("http://%s:9876/download/cas", host))
 
-	var lastErr error
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+
+	type fetchOutcome struct {
+		url      string
+		ca       *x509.Certificate
+		pemBytes []byte
+		err      error
+	}
+
+	results := make(chan fetchOutcome, len(urls))
+	var wg sync.WaitGroup
 	for _, u := range urls {
-		req, err := http.NewRequest(http.MethodGet, u, nil)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		body, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if resp.StatusCode != http.StatusOK {
-			lastErr = fmt.Errorf("endpoint %s returned HTTP %d", u, resp.StatusCode)
-			continue
-		}
-		if len(body) == 0 {
-			lastErr = fmt.Errorf("endpoint %s returned empty body", u)
-			continue
-		}
+		u := u
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			client := &http.Client{
+				Transport: &http.Transport{
+					Proxy: nil, // NEVER use proxy for CA retrieval
+					DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+						c, err := dialProxyReachable(addr)
+						if err == nil {
+							return c, nil
+						}
+						return (&net.Dialer{Timeout: 2500 * time.Millisecond}).DialContext(dctx, network, addr)
+					},
+					ResponseHeaderTimeout: 3 * time.Second,
+					DisableKeepAlives:     true,
+				},
+				Timeout: 3500 * time.Millisecond,
+			}
 
-		// Try parsing as PEM
-		var certs []*x509.Certificate
-		var pemBytes []byte
-		rest := body
-		for {
-			var block *pem.Block
-			block, rest = pem.Decode(rest)
-			if block == nil {
-				break
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+			if err != nil {
+				results <- fetchOutcome{url: u, err: err}
+				return
 			}
-			if block.Type == "CERTIFICATE" {
-				c, err := x509.ParseCertificate(block.Bytes)
-				if err == nil {
-					certs = append(certs, c)
-					pemBytes = append(pemBytes, pem.EncodeToMemory(block)...)
-				}
+			resp, err := client.Do(req)
+			if err != nil {
+				results <- fetchOutcome{url: u, err: err}
+				return
 			}
-		}
+			body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			resp.Body.Close()
+			if err != nil {
+				results <- fetchOutcome{url: u, err: err}
+				return
+			}
+			if resp.StatusCode != http.StatusOK {
+				results <- fetchOutcome{url: u, err: fmt.Errorf("endpoint %s returned HTTP %d", u, resp.StatusCode)}
+				return
+			}
+			if len(body) == 0 {
+				results <- fetchOutcome{url: u, err: fmt.Errorf("endpoint %s returned empty body", u)}
+				return
+			}
 
-		// If not PEM, try parsing as raw DER
-		if len(certs) == 0 {
-			parsed, err := x509.ParseCertificates(body)
-			if err == nil && len(parsed) > 0 {
-				certs = parsed
-				for _, c := range certs {
-					pemBlock := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})
-					pemBytes = append(pemBytes, pemBlock...)
-				}
+			certs, pemBytes := parseCertificatesFromBytes(body)
+			if len(certs) > 0 {
+				targetCA := selectRootCA(certs)
+				results <- fetchOutcome{url: u, ca: targetCA, pemBytes: pemBytes}
+				return
 			}
-		}
+			results <- fetchOutcome{url: u, err: fmt.Errorf("endpoint %s returned no valid certificates", u)}
+		}()
+	}
 
-		if len(certs) > 0 {
-			// Find root CA (self-signed or last in chain)
-			targetCA := certs[len(certs)-1]
-			for _, c := range certs {
-				if c.CheckSignatureFrom(c) == nil {
-					targetCA = c
-					break
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+
+	var lastErr error
+	for out := range results {
+		if out.ca != nil {
+			cancel()
+			log.Infoln("[check-cert] Successfully retrieved CA from %s (subject: %s)", out.url, out.ca.Subject.CommonName)
+			// Drain remaining outcomes asynchronously so goroutines don't block.
+			go func() {
+				for range results {
 				}
-			}
-			log.Infoln("[check-cert] Successfully retrieved CA from %s (subject: %s)", u, targetCA.Subject.CommonName)
-			return targetCA, pemBytes, nil
+			}()
+			return out.ca, out.pemBytes, nil
 		}
-		lastErr = fmt.Errorf("endpoint %s returned no valid certificates", u)
+		if out.err != nil {
+			lastErr = out.err
+		}
 	}
 
 	return nil, nil, fmt.Errorf("could not fetch CA from endpoints: %v", lastErr)
@@ -270,7 +331,12 @@ func checkCert(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var lastErr string
+	deadline := time.Now().Add(12 * time.Second)
 	for _, target := range targets {
+		if time.Now().After(deadline) {
+			lastErr = "certificate probe timed out"
+			break
+		}
 		result, dialFailed := probeCert(proxyAddr, target, req.Username, req.Password)
 		if dialFailed {
 			// Proxy TCP address itself is unreachable on all interfaces — no point
@@ -460,7 +526,7 @@ func probeCert(proxyAddr, testHost, username, password string) (*CertCheckResult
 		return &CertCheckResult{Error: fmt.Sprintf("proxy returned %d", resp.StatusCode)}, false
 	}
 
-	conn.SetReadDeadline(time.Time{})
+	conn.SetDeadline(time.Now().Add(4 * time.Second))
 	tlsConn := tls.Client(conn, &tls.Config{
 		ServerName:         sni,
 		InsecureSkipVerify: true,
@@ -468,6 +534,7 @@ func probeCert(proxyAddr, testHost, username, password string) (*CertCheckResult
 	if err := tlsConn.Handshake(); err != nil {
 		return nil, false
 	}
+	conn.SetDeadline(time.Time{})
 	defer tlsConn.Close()
 
 	certs := tlsConn.ConnectionState().PeerCertificates
@@ -476,23 +543,7 @@ func probeCert(proxyAddr, testHost, username, password string) (*CertCheckResult
 	}
 
 	leaf := certs[0]
-	systemRoots, err := x509.SystemCertPool()
-	if err != nil {
-		systemRoots = x509.NewCertPool()
-	}
-
-	// 1. Append in-memory dynamically installed certificates (bypasses Go's sync.Once SystemCertPool cache)
-	extraRootsMu.RLock()
-	if len(extraRootsPEM) > 0 {
-		systemRoots.AppendCertsFromPEM(extraRootsPEM)
-	}
-	extraRootsMu.RUnlock()
-
-	// 2. Append any certificates from proxy_ca_bundle.pem if present on disk
-	bundlePath := filepath.Join(constants.Path.HomeDir(), "proxy_ca_bundle.pem")
-	if data, err := os.ReadFile(bundlePath); err == nil && len(data) > 0 {
-		systemRoots.AppendCertsFromPEM(data)
-	}
+	systemRoots := buildVerifyRootPool()
 
 	intermediates := x509.NewCertPool()
 	for _, c := range certs[1:] {

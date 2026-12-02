@@ -233,10 +233,23 @@ func maskToCIDR(network, mask string) string {
 // Hostnames are resolved using goLookup (avoiding Fake-IP 198.18.x.x) and
 // dialed via dialer.DialContext with bypass awareness.
 func Fetch(pacURL string) (string, error) {
+	return FetchWithTimeout(pacURL, 15*time.Second)
+}
+
+// FetchWithTimeout downloads a PAC script with an explicit upper-bound timeout.
+func FetchWithTimeout(pacURL string, timeout time.Duration) (string, error) {
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
 	pacURL = NormalizePACURL(pacURL)
 	u, err := neturl.Parse(pacURL)
 	if err != nil {
 		return "", fmt.Errorf("parse %s: %w", pacURL, err)
+	}
+
+	dialTimeout := timeout
+	if dialTimeout > 5*time.Second {
+		dialTimeout = 5 * time.Second
 	}
 
 	dialContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -267,7 +280,7 @@ func Fetch(pacURL string) (string, error) {
 		if targetIP == nil {
 			// Avoid falling back to dialer.DialContext with an unresolved hostname,
 			// which would route DNS through cResolver.DefaultResolver (e.g. 114.114.114.114).
-			return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, network, net.JoinHostPort(host, port))
+			return (&net.Dialer{Timeout: dialTimeout}).DialContext(ctx, network, net.JoinHostPort(host, port))
 		}
 
 		defIface := dialer.DefaultInterface.Load()
@@ -285,7 +298,11 @@ func Fetch(pacURL string) (string, error) {
 			if !targetIP.IsPrivate() {
 				return dialer.DialContext(ctx, network, targetAddr, dialer.WithInterface(defIface))
 			}
-			ifaceCtx, ifaceCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+			ifaceTimeout := 2500 * time.Millisecond
+			if timeout < ifaceTimeout {
+				ifaceTimeout = timeout
+			}
+			ifaceCtx, ifaceCancel := context.WithTimeout(ctx, ifaceTimeout)
 			c, err := dialer.DialContext(ifaceCtx, network, targetAddr, dialer.WithInterface(defIface))
 			ifaceCancel()
 			if err == nil {
@@ -297,7 +314,7 @@ func Fetch(pacURL string) (string, error) {
 	}
 
 	client := &http.Client{
-		Timeout: 15 * time.Second,
+		Timeout: timeout,
 		Transport: &http.Transport{
 			Proxy:           nil, // bypass system proxy
 			DialContext:     dialContext,

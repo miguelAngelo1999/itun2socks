@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestRegistry_UpdateRetriesWhenCompiledNil(t *testing.T) {
@@ -101,5 +102,43 @@ func TestRegistry_EnsureCompiledAndNormalizePACURL(t *testing.T) {
 	}
 	if _, hasPAC, _ := reg.EvalDirective("brand-new-pac", "https://www.google.com/", "www.google.com"); hasPAC {
 		t.Fatalf("expected entry removed after empty pacUrl")
+	}
+}
+
+func TestRegistry_UpdateWithPriority_DoesNotBlockOnSlowNonSelectedProxy(t *testing.T) {
+	fastSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`function FindProxyForURL(url, host) { return "PROXY 10.60.0.1:8082"; }`))
+	}))
+	defer fastSrv.Close()
+
+	slowDone := make(chan struct{})
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(3 * time.Second):
+		case <-slowDone:
+		}
+		_, _ = w.Write([]byte(`function FindProxyForURL(url, host) { return "DIRECT"; }`))
+	}))
+	defer func() {
+		close(slowDone)
+		slowSrv.Close()
+	}()
+
+	reg := NewRegistry()
+	proxies := []map[string]any{
+		{"id": "selected-fast", "server": "10.60.0.1", "pacUrl": fastSrv.URL},
+		{"id": "inactive-slow", "server": "10.70.0.1", "pacUrl": slowSrv.URL},
+	}
+
+	start := time.Now()
+	reg.UpdateWithPriority(proxies, "selected-fast", "")
+	elapsed := time.Since(start)
+
+	if elapsed > 1500*time.Millisecond {
+		t.Fatalf("UpdateWithPriority blocked on inactive slow proxy: took %v", elapsed)
+	}
+	dir, hasPAC, _ := reg.EvalDirective("selected-fast", "https://example.com/", "example.com")
+	if !hasPAC || dir != "PROXY 10.60.0.1:8082" {
+		t.Fatalf("expected selected proxy PAC to be ready immediately: hasPAC=%v dir=%q", hasPAC, dir)
 	}
 }
