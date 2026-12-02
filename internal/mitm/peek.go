@@ -50,8 +50,16 @@ func (c *replayConn) prefixSnapshot() []byte {
 // returning the offered ALPN list, real TLS SNI, a replayConn serving the exact
 // bytes from offset 0, and a snapshot of helloBytes for reactive raw tunneling.
 func PeekClientHello(conn net.Conn) (alpn []string, sni string, wrapped net.Conn, helloBytes []byte) {
+	return PeekClientHelloTimeout(conn, 5*time.Second)
+}
+
+// PeekClientHelloTimeout peeks a TLS ClientHello with a caller-specified read
+// deadline so TUN SNI sniffing can stay fast and never stall non-TLS flows.
+func PeekClientHelloTimeout(conn net.Conn, timeout time.Duration) (alpn []string, sni string, wrapped net.Conn, helloBytes []byte) {
 	rc := &recordingConn{Conn: conn}
-	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if timeout > 0 {
+		_ = conn.SetReadDeadline(time.Now().Add(timeout))
+	}
 	defer conn.SetReadDeadline(time.Time{})
 
 	var capturedALPN []string

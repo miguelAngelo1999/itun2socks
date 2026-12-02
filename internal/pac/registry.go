@@ -241,18 +241,44 @@ func (r *Registry) IsPacOnly(proxyId string) bool {
 	return e != nil && e.pacOnly
 }
 
-// ShouldDirect is the convenience check for the routing hook.
-func (r *Registry) ShouldDirect(proxyId, host string, port string, isTLS bool) bool {
-	if proxyId == "" {
-		return false
-	}
-
+// FormatEvalURL builds the FindProxyForURL(url, host) url argument cleanly for
+// hostnames, IPv4 literals, and IPv6 literals. Standard HTTP/HTTPS ports (:80 /
+// :443) are omitted to match browser PAC behavior; non-standard ports (e.g.
+// 3389, 8080, 9876) are preserved.
+func FormatEvalURL(host, port string, isTLS bool) string {
+	host = strings.TrimSpace(host)
+	port = strings.TrimSpace(port)
 	scheme := "http"
 	if isTLS {
 		scheme = "https"
 	}
-	url := fmt.Sprintf("%s://%s:%s/", scheme, host, port)
-	result, hasPAC := r.Eval(proxyId, url, host)
+	hostPart := host
+	if strings.Contains(hostPart, ":") && !strings.HasPrefix(hostPart, "[") {
+		hostPart = "[" + hostPart + "]"
+	}
+	omitPort := port == "" || (!isTLS && port == "80") || (isTLS && port == "443")
+	if omitPort {
+		return fmt.Sprintf("%s://%s/", scheme, hostPart)
+	}
+	return fmt.Sprintf("%s://%s:%s/", scheme, hostPart, port)
+}
+
+// ShouldDirect is the convenience check for the routing hook.
+// Accepts hostnames or bare IP literals (e.g. raw TCP destinations in TUN mode).
+func (r *Registry) ShouldDirect(proxyId, host string, port string, isTLS bool) bool {
+	if proxyId == "" {
+		return false
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return false
+	}
+
+	evalURL := FormatEvalURL(host, port, isTLS)
+	result, hasPAC := r.Eval(proxyId, evalURL, host)
+	if !hasPAC && r.RetryCompile(proxyId) {
+		result, hasPAC = r.Eval(proxyId, evalURL, host)
+	}
 	return hasPAC && result == "DIRECT"
 }
 

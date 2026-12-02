@@ -157,6 +157,12 @@ func GetProxy(rule constants.Policy) (C.Proxy, error) {
 	return connDialer, nil
 }
 
+// RematchMetadata re-evaluates rules after additional host information (such
+// as DNS cache lookup or TLS SNI sniffing in TUN mode) becomes available.
+func RematchMetadata(metadata *C.Metadata) rule_engine.Rule {
+	return handleMetadata(metadata)
+}
+
 func handleMetadata(metadata *C.Metadata) rule_engine.Rule {
 
 	rule := resolveMetadata(metadata)

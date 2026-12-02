@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/igoogolx/itun2socks/internal/conn"
+	"github.com/igoogolx/itun2socks/internal/constants"
 	"github.com/igoogolx/itun2socks/internal/dns"
 	"github.com/igoogolx/itun2socks/internal/mitm"
 	"github.com/igoogolx/itun2socks/internal/tunnel/statistic"
@@ -38,27 +39,43 @@ func handleTCPConn(ct conn.TcpConnContext) {
 		}
 	}()
 
-	// Opt-in adaptive HTTPS/HTTP MITM inspection (only active when enabled + CA
-	// trusted + host matches Targeted/Broad scope, or plain HTTP URL rules).
-	mitmMeta := *ct.Metadata()
-	if mitmMeta.Host == "" && mitmMeta.DstIP != nil {
-		if cachedHost, ok := dns.GetCachedDnsItem(mitmMeta.DstIP.String()); ok && cachedHost != "" {
-			mitmMeta.Host = cachedHost
+	// Populate missing hostname for TUN bare-IP connections before rule/PAC/MITM
+	// routing: first from Lux's DNS cache, then via a fast lossless TLS ClientHello
+	// SNI peek on port 443 (client-first TLS — never stalls server-first protocols).
+	meta := ct.Metadata()
+	rule := ct.Rule()
+	if meta.Host == "" && meta.DstIP != nil {
+		if cachedHost, ok := dns.GetCachedDnsItem(meta.DstIP.String()); ok && cachedHost != "" {
+			meta.Host = cachedHost
 		}
 	}
-	if passthrough, handled := mitm.DefaultEngine.HandleConn(ct.Ctx(), localConn, &mitmMeta, ct.Rule()); handled {
+	if meta.Host == "" && meta.DstPort == 443 {
+		_, sni, peekedConn, _ := mitm.PeekClientHelloTimeout(localConn, 250*time.Millisecond)
+		localConn = peekedConn
+		if sni != "" {
+			meta.Host = sni
+		}
+	}
+	if meta.Host != "" && ct.Rule().Type() == constants.RuleBuiltIn {
+		rule = conn.RematchMetadata(meta)
+	}
+
+	// Opt-in adaptive HTTPS/HTTP MITM inspection (only active when enabled + CA
+	// trusted + host matches Targeted/Broad scope, or plain HTTP URL rules).
+	mitmMeta := *meta
+	if passthrough, handled := mitm.DefaultEngine.HandleConn(ct.Ctx(), localConn, &mitmMeta, rule); handled {
 		return
 	} else if passthrough != nil {
 		localConn = passthrough
 	}
 
-	target := conn.FormatTargetForLog(ct.Metadata())
-	procTag := conn.FormatProcessTag(ct.Metadata())
-	policy := ct.Rule().GetPolicy()
+	target := conn.FormatTargetForLog(meta)
+	procTag := conn.FormatProcessTag(meta)
+	policy := rule.GetPolicy()
 	policyLabel := conn.ResolvePolicyLabel(policy)
 
 	var err error
-	remoteConn, err = conn.NewTcpConn(ct.Ctx(), ct.Metadata(), ct.Rule(), network_iface.GetDefaultInterfaceName())
+	remoteConn, err = conn.NewTcpConn(ct.Ctx(), meta, rule, network_iface.GetDefaultInterfaceName())
 	if err != nil {
 		if tag, denied := ClassifyProxyError(err); denied {
 			log.Warnln(log.FormatLog(log.TcpPrefix, "[DENY] [PROXY_DENIED] [%s] %s%s via %s — %v"), tag, target, procTag, policyLabel, err)
@@ -67,7 +84,7 @@ func handleTCPConn(ct conn.TcpConnContext) {
 		}
 		return
 	}
-	tracker := statistic.NewTCPTracker(remoteConn, statistic.DefaultManager, ct.Metadata(), ct.Rule())
+	tracker := statistic.NewTCPTracker(remoteConn, statistic.DefaultManager, meta, rule)
 	remoteConn = tracker
 
 	// CopyConn, rather than two bufio.Copy goroutines joined by a WaitGroup.

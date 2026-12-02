@@ -77,33 +77,70 @@ func NewTcpConnContext(ctx context.Context, conn net.Conn, metadata *C.Metadata,
 
 }
 
+var (
+	_, tunInternalNet, _ = net.ParseCIDR("10.255.0.0/16")
+	_, fakeIPPoolNet, _  = net.ParseCIDR("198.18.0.0/15")
+)
+
+func isPrivateNonTunIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if tunInternalNet.Contains(ip) || fakeIPPoolNet.Contains(ip) {
+		return false
+	}
+	return ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast()
+}
+
 func NewTcpConn(ctx context.Context, metadata *C.Metadata, rule rule_engine.Rule, defaultInterface string) (net.Conn, error) {
 	policy := rule.GetPolicy()
 
-	// Per-proxy PAC: if the rule chose a named proxy, consult that proxy's PAC
-	// before dialing. If the PAC says DIRECT, bypass the proxy entirely.
-	//
-	// This runs AFTER rule matching (custom rules already won) and BEFORE
-	// dialing, so it cannot override a user's explicit rule — it only provides a
-	// secondary filter within the chosen proxy's scope.
-	//
-	// Also applies to the "selected" proxy (PolicyProxy): it's just another proxy
-	// with an id, and its PAC is in the same registry.
+	// Per-proxy PAC: if the rule chose a named proxy (or selected PolicyProxy),
+	// consult that proxy's PAC before dialing — for BOTH hostnames (DNS/FakeIP/
+	// SNI) AND bare destination IPs (raw TCP in TUN mode). If the PAC says
+	// DIRECT, dial directly bound to defaultInterface (IP_UNICAST_IF on Windows /
+	// IP_BOUND_IF on macOS for public IPs; kernel routing for private/LAN IPs)
+	// so traffic never loops back into utun0 and never hits Squid.
 	proxyId := proxyIdForPolicy(policy)
 	if proxyId == "" && policy == constants.PolicyProxy {
 		proxyId = GetSelectedProxyId()
 	}
-	if proxyId != "" && metadata.Host != "" && !pac.DefaultRegistry.IsPacOnly(proxyId) {
+	evalHost := strings.TrimSpace(metadata.Host)
+	if evalHost == "" && metadata.DstIP != nil {
+		evalHost = metadata.DstIP.String()
+	}
+	pacExplicitlyProxied := false
+	if proxyId != "" && evalHost != "" && !pac.DefaultRegistry.IsPacOnly(proxyId) {
 		port := fmt.Sprintf("%d", metadata.DstPort)
 		isTLS := metadata.DstPort == 443
-		if pac.DefaultRegistry.ShouldDirect(proxyId, metadata.Host, port, isTLS) {
-			log.Debugln("[pac-proxy] %s:%s → DIRECT (proxy %s PAC override)", metadata.Host, port, proxyId)
+		if pac.DefaultRegistry.ShouldDirect(proxyId, evalHost, port, isTLS) {
+			log.Debugln("[pac-proxy] %s:%s → DIRECT (proxy %s PAC override)", evalHost, port, proxyId)
 			directDialer, err := GetProxy(constants.PolicyDirect)
 			if err != nil {
 				return nil, err
 			}
 			return directDialer.DialContext(ctx, metadata, dialer.WithInterface(defaultInterface), dialer.WithBypassIfaceForPrivate(true))
 		}
+		if res, hasPAC := pac.DefaultRegistry.Eval(proxyId, pac.FormatEvalURL(evalHost, port, isTLS), evalHost); hasPAC && res != "DIRECT" {
+			pacExplicitlyProxied = true
+		}
+	}
+
+	// Defense-in-depth for private/LAN raw TCP destinations that somehow enter
+	// TUN under the fallback built-in policy (not an explicit user PROXY rule
+	// and not explicitly marked PROXY by PAC): never blindly wrap private-LAN
+	// raw TCP (e.g. RDP 3389, SMB 445, SSH 22) into HTTP CONNECT to Squid.
+	if policy != constants.PolicyDirect &&
+		policy != constants.PolicyReject &&
+		rule.Type() == constants.RuleBuiltIn &&
+		!pacExplicitlyProxied &&
+		isPrivateNonTunIP(metadata.DstIP) {
+		log.Debugln("[lan-direct] %s:%d → DIRECT (private IP fallback safety)", metadata.DstIP.String(), metadata.DstPort)
+		directDialer, err := GetProxy(constants.PolicyDirect)
+		if err != nil {
+			return nil, err
+		}
+		return directDialer.DialContext(ctx, metadata, dialer.WithInterface(defaultInterface), dialer.WithBypassIfaceForPrivate(true))
 	}
 
 	connDialer, err := GetProxy(policy)

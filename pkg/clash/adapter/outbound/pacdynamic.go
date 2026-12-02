@@ -136,11 +136,7 @@ func (p *PacDynamic) upstreamFor(d pac.Directive) (C.ProxyAdapter, error) {
 // evalURL builds the FindProxyForURL(url, host) url argument from metadata.
 func evalURL(metadata *C.Metadata) (url, host string) {
 	host = metadata.String()
-	scheme := "http"
-	if metadata.DstPort == 443 {
-		scheme = "https"
-	}
-	return fmt.Sprintf("%s://%s:%s/", scheme, host, metadata.DstPort.String()), host
+	return pac.FormatEvalURL(host, metadata.DstPort.String(), metadata.DstPort == 443), host
 }
 
 // DialContext implements C.ProxyAdapter.
@@ -169,22 +165,18 @@ func (p *PacDynamic) DialContext(ctx context.Context, metadata *C.Metadata, opts
 	var lastErr error
 	for idx, d := range directives {
 		if d.IsDirect() {
-			var targetIP net.IP
-			if ip := net.ParseIP(metadata.Host); ip != nil {
-				targetIP = ip
-			} else if metadata.DstIP != nil {
-				targetIP = metadata.DstIP
-			} else if ipStr := pac.GoLookup(metadata.Host); ipStr != "" {
-				targetIP = net.ParseIP(ipStr)
-			}
-
 			directOpts := append([]dialer.Option(nil), opts...)
-			defIface := dialer.DefaultInterface.Load()
-			// If target IP is NOT covered by bypass excluded prefixes and is NOT a private IP
-			// (which could be routed over a corporate VPN utun interface), bind default interface
-			// to prevent entering TUN and creating a routing loop (matching conn/tcp.go:118).
-			if defIface != "" && targetIP != nil && !pac.IsBypassed(targetIP) && !targetIP.IsPrivate() {
-				directOpts = append(directOpts, dialer.WithInterface(defIface))
+			if defIface := dialer.DefaultInterface.Load(); defIface != "" {
+				// Bind outbound DIRECT sockets to the physical default interface
+				// (IP_UNICAST_IF on Windows / IP_BOUND_IF on macOS) for public IPs
+				// so TUN-exempted public destinations never loop back into utun0,
+				// while WithBypassIfaceForPrivate(true) keeps private/LAN/VPN IPs
+				// on the kernel routing table (consistent with conn/tcp.go).
+				directOpts = append(
+					directOpts,
+					dialer.WithInterface(defIface),
+					dialer.WithBypassIfaceForPrivate(true),
+				)
 			}
 
 			c, err := dialer.DialContext(ctx, "tcp", metadata.RemoteAddress(), p.Base.DialOptions(directOpts...)...)
