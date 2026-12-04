@@ -10,6 +10,8 @@ import (
 	"github.com/go-chi/render"
 	configuration2 "github.com/igoogolx/itun2socks/internal/configuration"
 	"github.com/igoogolx/itun2socks/internal/executor"
+	"github.com/igoogolx/itun2socks/internal/tunnel"
+	"github.com/igoogolx/itun2socks/pkg/clash/adapter/outbound"
 )
 
 func settingRouter() http.Handler {
@@ -44,6 +46,11 @@ func getSetting(w http.ResponseWriter, r *http.Request) {
 	}
 	render.JSON(w, r, render.M{
 		"setting": setting,
+		"appIdentityStatus": render.M{
+			"enabled":        setting.EffectiveSendAppIdentity(),
+			"findTcpProcess": tunnel.ShouldFindTcpProcess(),
+			"luxTokenLoaded": outbound.HasDeviceIdentityKey(),
+		},
 	})
 }
 

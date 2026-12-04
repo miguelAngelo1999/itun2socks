@@ -102,6 +102,13 @@ func IsAppIdentityEnabled() bool {
 	return appIdentityEnabled
 }
 
+// HasDeviceIdentityKey reports whether a valid per-device AES-256-GCM key file
+// (or test override) is currently loaded so upstream CONNECT headers use
+// encrypted X-Lux-Token v1 instead of cleartext X-Lux-App* headers.
+func HasDeviceIdentityKey() bool {
+	return globalDeviceIdentity.get() != nil
+}
+
 func getAppIdentityConfig() (enabled bool, secret string) {
 	appIdentityMu.RLock()
 	defer appIdentityMu.RUnlock()

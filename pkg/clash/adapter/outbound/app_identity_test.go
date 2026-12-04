@@ -574,3 +574,25 @@ func TestDeviceIdentityValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestHasDeviceIdentityKey(t *testing.T) {
+	isolateNoDeviceIdentityFile(t)
+	if HasDeviceIdentityKey() {
+		t.Fatal("expected HasDeviceIdentityKey() == false when no device identity key is loaded")
+	}
+
+	key := make([]byte, 32)
+	if err := SetDeviceIdentityKey("k1", "dev-1", key); err != nil {
+		t.Fatalf("SetDeviceIdentityKey failed: %v", err)
+	}
+	if !HasDeviceIdentityKey() {
+		t.Fatal("expected HasDeviceIdentityKey() == true after SetDeviceIdentityKey")
+	}
+
+	if err := SetDeviceIdentityKey("", "", nil); err != nil {
+		t.Fatalf("reset SetDeviceIdentityKey failed: %v", err)
+	}
+	if HasDeviceIdentityKey() {
+		t.Fatal("expected HasDeviceIdentityKey() == false after reset")
+	}
+}
