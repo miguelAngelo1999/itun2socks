@@ -18,14 +18,22 @@ package sysproxy
 
 import (
 	"bytes"
+	"crypto/sha1"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/pem"
+	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/igoogolx/itun2socks/internal/constants"
 	"github.com/igoogolx/itun2socks/pkg/log"
@@ -373,19 +381,27 @@ func getSOCKSProxy() (host string, port string, enabled bool, err error) {
 
 // ── env-var proxy (macOS) ────────────────────────────────────────────────────
 
-// consoleUserLoginKeychains returns the login keychain files of the logged-in
-// GUI user (not root). Uses SUDO_USER when lux_core was started through sudo,
-// otherwise the owner of /dev/console. Missing files are skipped.
-func consoleUserLoginKeychains() []string {
+func consoleUserName() string {
 	name := os.Getenv("SUDO_USER")
 	if name == "" || name == "root" {
 		out, err := exec.Command("stat", "-f", "%Su", "/dev/console").Output()
 		if err != nil {
-			return nil
+			return ""
 		}
 		name = strings.TrimSpace(string(out))
 	}
 	if name == "" || name == "root" {
+		return ""
+	}
+	return name
+}
+
+// consoleUserLoginKeychains returns the login keychain files of the logged-in
+// GUI user (not root). Uses SUDO_USER when lux_core was started through sudo,
+// otherwise the owner of /dev/console. Missing files are skipped.
+func consoleUserLoginKeychains() []string {
+	name := consoleUserName()
+	if name == "" {
 		return nil
 	}
 	u, err := user.Lookup(name)
@@ -402,48 +418,407 @@ func consoleUserLoginKeychains() []string {
 	return found
 }
 
-// exportProxyCACerts exports all trusted CA certificates from the macOS System
-// Keychain into a PEM bundle that Node.js can read via NODE_EXTRA_CA_CERTS.
+// decodePlistValue recursively decodes an Apple XML plist element into Go
+// maps, slices, strings, ints, and bools.
+func decodePlistValue(dec *xml.Decoder, start xml.StartElement) (any, error) {
+	switch start.Name.Local {
+	case "dict":
+		m := make(map[string]any)
+		var curKey string
+		hasKey := false
+		for {
+			tok, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			switch t := tok.(type) {
+			case xml.StartElement:
+				if t.Name.Local == "key" {
+					var k string
+					if err := dec.DecodeElement(&k, &t); err != nil {
+						return nil, err
+					}
+					curKey = k
+					hasKey = true
+				} else {
+					v, err := decodePlistValue(dec, t)
+					if err != nil {
+						return nil, err
+					}
+					if hasKey {
+						m[curKey] = v
+						hasKey = false
+					}
+				}
+			case xml.EndElement:
+				return m, nil
+			}
+		}
+	case "array":
+		var arr []any
+		for {
+			tok, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			switch t := tok.(type) {
+			case xml.StartElement:
+				v, err := decodePlistValue(dec, t)
+				if err != nil {
+					return nil, err
+				}
+				arr = append(arr, v)
+			case xml.EndElement:
+				return arr, nil
+			}
+		}
+	case "string", "date", "data":
+		var s string
+		if err := dec.DecodeElement(&s, &start); err != nil {
+			return nil, err
+		}
+		return strings.TrimSpace(s), nil
+	case "integer":
+		var s string
+		if err := dec.DecodeElement(&s, &start); err != nil {
+			return nil, err
+		}
+		n, _ := strconv.Atoi(strings.TrimSpace(s))
+		return n, nil
+	case "true":
+		_ = dec.Skip()
+		return true, nil
+	case "false":
+		_ = dec.Skip()
+		return false, nil
+	default:
+		_ = dec.Skip()
+		return nil, nil
+	}
+}
+
+// parseDarwinTrustSettingsXML parses the XML plist produced by
+// `security trust-settings-export` and returns uppercase SHA-1 sets for
+// general SSL-trusted CAs and explicitly denied certificates.
+func parseDarwinTrustSettingsXML(data []byte) (trustedSHA1 map[string]bool, deniedSHA1 map[string]bool) {
+	trustedSHA1 = make(map[string]bool)
+	deniedSHA1 = make(map[string]bool)
+	if len(bytes.TrimSpace(data)) == 0 {
+		return trustedSHA1, deniedSHA1
+	}
+
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	var rootDict map[string]any
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF || err != nil {
+			break
+		}
+		if se, ok := tok.(xml.StartElement); ok && se.Name.Local == "dict" {
+			v, err := decodePlistValue(dec, se)
+			if err == nil {
+				rootDict, _ = v.(map[string]any)
+			}
+			break
+		}
+	}
+	if rootDict == nil {
+		return trustedSHA1, deniedSHA1
+	}
+	trustList, _ := rootDict["trustList"].(map[string]any)
+	for rawKey, rawEntry := range trustList {
+		sha1Hex := strings.ToUpper(strings.TrimSpace(rawKey))
+		if sha1Hex == "" {
+			continue
+		}
+		entry, ok := rawEntry.(map[string]any)
+		if !ok {
+			continue
+		}
+		rawTS, hasTS := entry["trustSettings"]
+		if !hasTS {
+			// Absent trustSettings means "Always Trust" for all policies.
+			trustedSHA1[sha1Hex] = true
+			continue
+		}
+		rules, _ := rawTS.([]any)
+		if len(rules) == 0 {
+			trustedSHA1[sha1Hex] = true
+			continue
+		}
+
+		trusted := false
+		denied := false
+		for _, r := range rules {
+			rule, ok := r.(map[string]any)
+			if !ok {
+				continue
+			}
+			policyName, _ := rule["kSecTrustSettingsPolicyName"].(string)
+			policyString, _ := rule["kSecTrustSettingsPolicyString"].(string)
+			if policyString != "" {
+				continue
+			}
+			if policyName != "" && policyName != "sslServer" {
+				continue
+			}
+			result := 1 // Apple defaults omitted kSecTrustSettingsResult to TrustRoot (1)
+			if resVal, exists := rule["kSecTrustSettingsResult"]; exists {
+				if n, ok := resVal.(int); ok {
+					result = n
+				}
+			}
+			switch result {
+			case 3: // kSecTrustSettingsResultDeny
+				denied = true
+			case 1, 2: // kSecTrustSettingsResultTrustRoot, kSecTrustSettingsResultTrustAsRoot
+				trusted = true
+			}
+		}
+		if denied {
+			deniedSHA1[sha1Hex] = true
+		} else if trusted {
+			trustedSHA1[sha1Hex] = true
+		}
+	}
+	return trustedSHA1, deniedSHA1
+}
+
+// loadDarwinUserTrustSettings exports the console user's Trust Settings (plus
+// admin-domain denials) so exportProxyCACerts honors per-user trusted roots and
+// excludes explicitly denied certificates even when lux_core runs as root.
+func loadDarwinUserTrustSettings() (trustedSHA1 map[string]bool, deniedSHA1 map[string]bool) {
+	trustedSHA1 = make(map[string]bool)
+	deniedSHA1 = make(map[string]bool)
+
+	exportFile := func(runExport func(plistPath string) error) []byte {
+		dir, err := os.MkdirTemp("", "lux-trust-*")
+		if err != nil {
+			return nil
+		}
+		defer os.RemoveAll(dir)
+		plistPath := filepath.Join(dir, "trust.plist")
+		if err := runExport(plistPath); err != nil {
+			return nil
+		}
+		data, err := os.ReadFile(plistPath)
+		if err != nil {
+			return nil
+		}
+		return data
+	}
+
+	// Admin domain (-d): collect explicit Deny overrides.
+	if adminData := exportFile(func(p string) error {
+		return exec.Command("/usr/bin/security", "trust-settings-export", "-d", p).Run()
+	}); len(adminData) > 0 {
+		_, adminDenied := parseDarwinTrustSettingsXML(adminData)
+		for k := range adminDenied {
+			deniedSHA1[k] = true
+		}
+	}
+
+	// Console user's domain: collect both per-user trusted CAs and Deny overrides.
+	userData := exportFile(func(p string) error {
+		if os.Geteuid() == 0 {
+			name := consoleUserName()
+			if name == "" {
+				return fmt.Errorf("no console user")
+			}
+			u, err := user.Lookup(name)
+			if err != nil {
+				return err
+			}
+			uid, err1 := strconv.Atoi(u.Uid)
+			gid, err2 := strconv.Atoi(u.Gid)
+			if err1 != nil || err2 != nil {
+				return fmt.Errorf("invalid uid/gid for %s", name)
+			}
+			dir := filepath.Dir(p)
+			_ = os.Chown(dir, uid, gid)
+			_ = os.Chmod(dir, 0700)
+			return exec.Command("sudo", "-u", name, "/usr/bin/security", "trust-settings-export", p).Run()
+		}
+		return exec.Command("/usr/bin/security", "trust-settings-export", p).Run()
+	})
+	if len(userData) > 0 {
+		uTrusted, uDenied := parseDarwinTrustSettingsXML(userData)
+		for k := range uDenied {
+			deniedSHA1[k] = true
+		}
+		for k := range uTrusted {
+			if !deniedSHA1[k] {
+				trustedSHA1[k] = true
+			}
+		}
+	}
+
+	return trustedSHA1, deniedSHA1
+}
+
+func certSHA1Hex(c *x509.Certificate) string {
+	sum := sha1.Sum(c.Raw)
+	return strings.ToUpper(hex.EncodeToString(sum[:]))
+}
+
+func parsePEMCerts(data []byte) []*x509.Certificate {
+	var certs []*x509.Certificate
+	rest := data
+	for {
+		var blk *pem.Block
+		blk, rest = pem.Decode(rest)
+		if blk == nil {
+			break
+		}
+		if blk.Type != "CERTIFICATE" {
+			continue
+		}
+		if c, err := x509.ParseCertificate(blk.Bytes); err == nil {
+			certs = append(certs, c)
+		}
+	}
+	return certs
+}
+
+// filterTrustedDarwinCerts filters built-in public roots and user/system-keychain
+// candidate certificates down to only currently-valid, genuinely SSL-trusted CAs
+// (plus valid intermediates chaining to those trusted roots).
+func filterTrustedDarwinCerts(
+	appleRoots []*x509.Certificate,
+	candidates []*x509.Certificate,
+	userTrustedSHA1 map[string]bool,
+	deniedSHA1 map[string]bool,
+	now time.Time,
+	isOSTrusted func(*x509.Certificate) bool,
+) []*x509.Certificate {
+	var result []*x509.Certificate
+	seen := make(map[string]bool)
+	emitted := make(map[string]bool)
+	trustedRootsPool := x509.NewCertPool()
+
+	isValidTime := func(c *x509.Certificate) bool {
+		return !now.Before(c.NotBefore) && !now.After(c.NotAfter)
+	}
+
+	for _, c := range appleRoots {
+		if c == nil || !isValidTime(c) {
+			continue
+		}
+		fp := certSHA1Hex(c)
+		if deniedSHA1[fp] || seen[fp] {
+			continue
+		}
+		seen[fp] = true
+		emitted[fp] = true
+		trustedRootsPool.AddCert(c)
+		result = append(result, c)
+	}
+
+	var filteredCandidates []*x509.Certificate
+	candidateInterPool := x509.NewCertPool()
+	for _, c := range candidates {
+		if c == nil || !isValidTime(c) {
+			continue
+		}
+		fp := certSHA1Hex(c)
+		if deniedSHA1[fp] || seen[fp] {
+			continue
+		}
+		// Exclude non-CA leaf certificates (e.g., pinned server certs without IsCA).
+		if !c.IsCA && c.CheckSignatureFrom(c) != nil {
+			continue
+		}
+		seen[fp] = true
+		filteredCandidates = append(filteredCandidates, c)
+		if c.IsCA && c.CheckSignatureFrom(c) != nil {
+			candidateInterPool.AddCert(c)
+		}
+	}
+
+	// Pass 1: roots/CAs trusted directly by macOS SecTrust or user Trust Settings.
+	for _, c := range filteredCandidates {
+		fp := certSHA1Hex(c)
+		if userTrustedSHA1[fp] || (isOSTrusted != nil && isOSTrusted(c)) {
+			emitted[fp] = true
+			trustedRootsPool.AddCert(c)
+			result = append(result, c)
+		}
+	}
+
+	// Pass 2: non-self-signed intermediate CAs whose chain anchors in trustedRootsPool
+	// (avoids Apple's 825-day leaf cap under SecTrust on multi-year intermediate CAs).
+	for _, c := range filteredCandidates {
+		fp := certSHA1Hex(c)
+		if emitted[fp] || !c.IsCA || c.CheckSignatureFrom(c) == nil {
+			continue
+		}
+		if _, err := c.Verify(x509.VerifyOptions{
+			Roots:         trustedRootsPool,
+			Intermediates: candidateInterPool,
+			CurrentTime:   now,
+			KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+		}); err == nil {
+			emitted[fp] = true
+			result = append(result, c)
+		}
+	}
+
+	return result
+}
+
+// exportProxyCACerts exports genuinely SSL-trusted CA certificates (plus valid
+// intermediates anchored to them) from the macOS keychains into a PEM bundle
+// that Node.js / Python / OpenSSL can read via NODE_EXTRA_CA_CERTS / SSL_CERT_FILE.
 //
-// Node.js does not read the macOS keychain — it has its own OpenSSL cert bundle.
-// The only official mechanism to add trust is NODE_EXTRA_CA_CERTS pointing at a
-// real PEM file. Setting it to the binary .keychain file does nothing.
+// Untrusted, expired, denied, and non-CA leaf certificates are filtered out so
+// stale keychain entries never mask untrusted MITM interception.
 //
 // Returns the path to the written bundle, or "" on failure.
 func exportProxyCACerts() string {
 	bundlePath := filepath.Join(constants.Path.HomeDir(), "proxy_ca_bundle.pem")
 
-	keychains := []string{
-		"/Library/Keychains/System.keychain",
-		"/System/Library/Keychains/SystemRootCertificates.keychain",
+	appleOut, err := exec.Command("/usr/bin/security", "find-certificate", "-a", "-p", "/System/Library/Keychains/SystemRootCertificates.keychain").Output()
+	var appleRoots []*x509.Certificate
+	if err == nil {
+		appleRoots = parsePEMCerts(appleOut)
+	} else {
+		log.Debugln("[sysproxy] find-certificate SystemRootCertificates: %v", err)
 	}
-	// lux_core runs as root, so the user's own login keychain (where a CA the
-	// user trusted by hand lives) is not on the default search list. Add it
-	// explicitly so those CAs reach Node/Electron too.
-	keychains = append(keychains, consoleUserLoginKeychains()...)
 
-	var buf bytes.Buffer
-	seen := map[string]bool{}
-	for _, keychain := range keychains {
-		out, err := exec.Command("security", "find-certificate", "-a", "-p", keychain).Output()
+	candidateKeychains := []string{"/Library/Keychains/System.keychain"}
+	// lux_core runs as root, so the user's own login keychain (where a CA the
+	// user trusted by hand lives) is not on the default search list.
+	candidateKeychains = append(candidateKeychains, consoleUserLoginKeychains()...)
+
+	var candidates []*x509.Certificate
+	for _, keychain := range candidateKeychains {
+		out, err := exec.Command("/usr/bin/security", "find-certificate", "-a", "-p", keychain).Output()
 		if err != nil {
 			log.Debugln("[sysproxy] find-certificate %s: %v", keychain, err)
 			continue
 		}
-		// De-duplicate: the same CA can sit in more than one keychain.
-		const endMarker = "-----END CERTIFICATE-----"
-		for _, block := range strings.SplitAfter(string(out), endMarker) {
-			block = strings.TrimSpace(block)
-			if !strings.Contains(block, "BEGIN CERTIFICATE") || seen[block] {
-				continue
-			}
-			seen[block] = true
-			buf.WriteString(block)
-			buf.WriteString("\n")
-		}
+		candidates = append(candidates, parsePEMCerts(out)...)
+	}
+
+	userTrustedSHA1, deniedSHA1 := loadDarwinUserTrustSettings()
+	trustedCerts := filterTrustedDarwinCerts(
+		appleRoots,
+		candidates,
+		userTrustedSHA1,
+		deniedSHA1,
+		time.Now(),
+		func(c *x509.Certificate) bool {
+			_, err := c.Verify(x509.VerifyOptions{})
+			return err == nil
+		},
+	)
+
+	var buf bytes.Buffer
+	for _, c := range trustedCerts {
+		_ = pem.Encode(&buf, &pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})
 	}
 	if buf.Len() == 0 {
-		log.Warnln("[sysproxy] exportProxyCACerts: no certs found, skipping bundle")
+		log.Warnln("[sysproxy] exportProxyCACerts: no trusted certs found, skipping bundle")
 		return ""
 	}
 	if err := os.MkdirAll(filepath.Dir(bundlePath), 0755); err != nil {
@@ -454,7 +829,7 @@ func exportProxyCACerts() string {
 		log.Warnln("[sysproxy] exportProxyCACerts: write failed: %v", err)
 		return ""
 	}
-	log.Infoln("[sysproxy] exported %d certs to %s", strings.Count(buf.String(), "BEGIN CERTIFICATE"), bundlePath)
+	log.Infoln("[sysproxy] exported %d trusted certs to %s", len(trustedCerts), bundlePath)
 	return bundlePath
 }
 

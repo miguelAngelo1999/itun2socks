@@ -58,18 +58,18 @@ func installCert(w http.ResponseWriter, r *http.Request) {
 	}
 	rootCA := selectRootCA(certs)
 
-	// If the root CA is already installed in the OS store (e.g. just installed
-	// via Flutter UAC elevation in non-elevated System mode), skip the privileged
-	// OS store write and simply sync lux_core's in-memory roots and CA bundle.
-	alreadyTrusted := rootCA != nil && isCertInSystemStore(rootCA)
+	// If the root CA is already trusted and every cert in the bundle is present
+	// in the OS store (e.g. just installed via UI prompt), skip the privileged OS
+	// store write and simply sync lux_core's in-memory roots and CA bundle.
+	alreadyTrusted := areCertsInstalledInSystemStore(certs, rootCA)
 
 	if !alreadyTrusted {
+		if !IsElevated {
+			render.Status(r, http.StatusForbidden)
+			render.JSON(w, r, NewErrorWithCode("administrator privileges are required to install the proxy certificate", NotElevatedErrorCode))
+			return
+		}
 		if runtime.GOOS == "windows" {
-			if !IsElevated {
-				render.Status(r, http.StatusForbidden)
-				render.JSON(w, r, NewErrorWithCode("administrator privileges are required to install the proxy certificate", NotElevatedErrorCode))
-				return
-			}
 			if err := installCertsWindows(certs, rootCA); err != nil {
 				log.Errorln("[install-cert] windows install failed: %v", err)
 				render.Status(r, http.StatusInternalServerError)
@@ -77,7 +77,7 @@ func installCert(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		} else {
-			if err := installCertsMacOS(certs); err != nil {
+			if err := installCertsMacOS(certs, rootCA); err != nil {
 				log.Errorln("[install-cert] macOS install failed: %v", err)
 				render.Status(r, http.StatusInternalServerError)
 				render.JSON(w, r, NewError(err.Error()))
@@ -150,33 +150,72 @@ func installCertsWindows(certs []*x509.Certificate, rootCA *x509.Certificate) er
 	return nil
 }
 
-func installCertsMacOS(certs []*x509.Certificate) error {
+func installCertsMacOS(certs []*x509.Certificate, rootCA *x509.Certificate) error {
 	stamp := time.Now().UnixNano()
+	hasSelfSignedRoot := rootCA != nil && rootCA.CheckSignatureFrom(rootCA) == nil
+
 	for i, c := range certs {
-		tmpPath := filepath.Join(os.TempDir(), fmt.Sprintf("lux-upstream-ca-%d-%d.cer", stamp, i))
-		if err := os.WriteFile(tmpPath, c.Raw, 0644); err != nil {
-			return fmt.Errorf("failed to write cert %d: %w", i, err)
+		if err := installSingleCertMacOS(i, c, stamp, hasSelfSignedRoot); err != nil {
+			return err
 		}
-
-		// Step 1: add to System.keychain (physical storage)
-		addCmd := exec.Command("/usr/bin/security", "add-certificates",
-			"-k", "/Library/Keychains/System.keychain", tmpPath)
-		if out, err := addCmd.CombinedOutput(); err != nil {
-			log.Infoln("[install-cert] add-certificates note: %s", strings.TrimSpace(string(out)))
-		}
-
-		// Step 2: set trust in the admin domain (-d) into System.keychain
-		trustCmd := exec.Command("/usr/bin/security", "add-trusted-cert",
-			"-d",
-			"-r", "trustRoot",
-			"-k", "/Library/Keychains/System.keychain",
-			tmpPath)
-		out, err := trustCmd.CombinedOutput()
-		_ = os.Remove(tmpPath)
-		if err != nil {
-			return fmt.Errorf("cert trust failed: %s", strings.TrimSpace(string(out)))
-		}
-		log.Infoln("[install-cert] macOS trust settings written for cert %d (%s)", i, c.Subject.CommonName)
 	}
+
+	if rootCA != nil && !isCertInSystemStore(rootCA) {
+		return fmt.Errorf("verification failed: certificate is not SSL-trusted in /Library/Keychains/System.keychain")
+	}
+	return nil
+}
+
+func installSingleCertMacOS(idx int, c *x509.Certificate, stamp int64, hasSelfSignedRoot bool) error {
+	tmpPath := filepath.Join(os.TempDir(), fmt.Sprintf("lux-upstream-ca-%d-%d.cer", stamp, idx))
+	if err := os.WriteFile(tmpPath, c.Raw, 0644); err != nil {
+		return fmt.Errorf("failed to write cert %d: %w", idx, err)
+	}
+	defer os.Remove(tmpPath)
+
+	// Step 1: add to System.keychain (physical storage)
+	addCmd := exec.Command("/usr/bin/security", "add-certificates",
+		"-k", "/Library/Keychains/System.keychain", tmpPath)
+	if out, err := addCmd.CombinedOutput(); err != nil {
+		log.Infoln("[install-cert] add-certificates note: %s", strings.TrimSpace(string(out)))
+	}
+
+	isSelfSigned := c.CheckSignatureFrom(c) == nil
+	var resultType string
+	switch {
+	case isSelfSigned:
+		resultType = "trustRoot"
+	case !hasSelfSignedRoot:
+		// Standalone non-self-signed intermediate/leaf CA requires trustAsRoot;
+		// macOS rejects trustRoot on non-self-signed certificates.
+		resultType = "trustAsRoot"
+	default:
+		// Intermediate accompanied by its self-signed root: physical presence in
+		// System.keychain is sufficient once the root has trustRoot.
+		log.Infoln("[install-cert] macOS intermediate cert %d (%s) added to System.keychain", idx, c.Subject.CommonName)
+		return nil
+	}
+
+	// Clear any stale admin trust entry before applying fresh trust settings.
+	_ = exec.Command("/usr/bin/security", "remove-trusted-cert", "-d", tmpPath).Run()
+
+	trustCmd := exec.Command("/usr/bin/security", "add-trusted-cert",
+		"-d",
+		"-r", resultType,
+		"-k", "/Library/Keychains/System.keychain",
+		tmpPath)
+	out, err := trustCmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("cert trust failed (%s): %s", resultType, strings.TrimSpace(string(out)))
+	}
+
+	if !isDarwinCertSSLTrusted(c) {
+		_ = exec.Command("/usr/bin/security", "remove-trusted-cert", "-d", tmpPath).Run()
+		_ = exec.Command("/usr/bin/security", "remove-trusted-cert", tmpPath).Run()
+		if out2, err2 := exec.Command("/usr/bin/security", "add-trusted-cert", "-d", "-r", resultType, "-k", "/Library/Keychains/System.keychain", tmpPath).CombinedOutput(); err2 != nil {
+			return fmt.Errorf("cert trust retry failed (%s): %s", resultType, strings.TrimSpace(string(out2)))
+		}
+	}
+	log.Infoln("[install-cert] macOS trust settings (%s) written for cert %d (%s)", resultType, idx, c.Subject.CommonName)
 	return nil
 }

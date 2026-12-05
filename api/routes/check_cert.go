@@ -2,6 +2,7 @@ package routes
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"crypto/sha256"
@@ -15,6 +16,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -92,7 +94,8 @@ func certIssuerName(name pkix.Name) string {
 	return toLatin1UTF8(name.String())
 }
 
-// isCertInSystemStore checks if the certificate is already present in the OS root store.
+// isCertInSystemStore checks if the certificate is already present (and on macOS,
+// genuinely SSL-trusted) in the OS root store.
 // Target Store: Cert:\LocalMachine\Root (Windows) or System.keychain (macOS).
 func isCertInSystemStore(cert *x509.Certificate) bool {
 	if cert == nil {
@@ -116,14 +119,199 @@ func isCertInSystemStore(cert *x509.Certificate) bool {
 		}
 		return false
 	} else if runtime.GOOS == "darwin" {
-		cmd := exec.Command("/usr/bin/security", "find-certificate", "-a", "-Z", "/Library/Keychains/System.keychain")
-		if out, err := cmd.Output(); err == nil {
-			if strings.Contains(strings.ToUpper(string(out)), sha1Thumbprint) {
-				return true
-			}
+		if strings.Contains(darwinSystemKeychainThumbprints(), sha1Thumbprint) {
+			// Presence in System.keychain alone is not enough on macOS: a cert
+			// imported without trustRoot ("Always Trust") fails Safari/SecTrust.
+			// Verify actual SSL trust via security verify-cert (-p ssl -L).
+			return isDarwinCertSSLTrusted(cert)
 		}
 	}
 	return false
+}
+
+// isCertPresentInSystemStore checks physical presence of cert in OS stores
+// (Root or CA intermediate store on Windows; System.keychain on macOS).
+func isCertPresentInSystemStore(cert *x509.Certificate) bool {
+	if cert == nil {
+		return false
+	}
+	sha1Bytes := sha1.Sum(cert.Raw)
+	sha1Thumbprint := strings.ToUpper(hex.EncodeToString(sha1Bytes[:]))
+
+	if runtime.GOOS == "windows" {
+		for _, store := range []string{"Root", "CA"} {
+			if exec.Command("certutil.exe", "-verifystore", store, sha1Thumbprint).Run() == nil {
+				return true
+			}
+		}
+		psCmd := exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+			fmt.Sprintf("@(Get-ChildItem Cert:\\LocalMachine\\Root,Cert:\\LocalMachine\\CA -ErrorAction SilentlyContinue | Where-Object { $_.Thumbprint -eq '%s' }).Count", sha1Thumbprint))
+		if out, err := psCmd.Output(); err == nil {
+			trimmed := strings.TrimSpace(string(out))
+			if trimmed != "" && trimmed != "0" {
+				return true
+			}
+		}
+		return false
+	} else if runtime.GOOS == "darwin" {
+		return strings.Contains(darwinSystemKeychainThumbprints(), sha1Thumbprint)
+	}
+	return false
+}
+
+// areCertsInstalledInSystemStore verifies that rootCA is trusted in the system
+// root store AND every certificate in the bundle is present in the OS store.
+func areCertsInstalledInSystemStore(certs []*x509.Certificate, rootCA *x509.Certificate) bool {
+	if rootCA == nil || !isCertInSystemStore(rootCA) {
+		return false
+	}
+	if runtime.GOOS == "darwin" {
+		dump := darwinSystemKeychainThumbprints()
+		for _, c := range certs {
+			if c == nil {
+				continue
+			}
+			sum := sha1.Sum(c.Raw)
+			if !strings.Contains(dump, strings.ToUpper(hex.EncodeToString(sum[:]))) {
+				return false
+			}
+		}
+		return true
+	}
+	for _, c := range certs {
+		if c == nil || c == rootCA {
+			continue
+		}
+		if !isCertPresentInSystemStore(c) {
+			return false
+		}
+	}
+	return true
+}
+
+func darwinSystemKeychainThumbprints() string {
+	out, err := exec.Command("/usr/bin/security", "find-certificate", "-a", "-Z", "/Library/Keychains/System.keychain").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.ToUpper(string(out))
+}
+
+func writeTempCertPEM(cert *x509.Certificate, pattern string) (string, error) {
+	f, err := os.CreateTemp("", pattern)
+	if err != nil {
+		return "", err
+	}
+	tmpPath := f.Name()
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
+	if _, err := f.Write(pemBytes); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	return tmpPath, nil
+}
+
+// isDarwinCertSSLTrusted checks whether macOS SecTrust actually trusts cert for
+// SSL (not merely whether it is present in System.keychain without trustRoot).
+func isDarwinCertSSLTrusted(cert *x509.Certificate) bool {
+	if cert == nil || len(cert.Raw) == 0 {
+		return false
+	}
+	tmpPath, err := writeTempCertPEM(cert, "lux-verify-ca-*.pem")
+	if err != nil {
+		return false
+	}
+	defer os.Remove(tmpPath)
+
+	if exec.Command("/usr/bin/security", "verify-cert", "-c", tmpPath, "-p", "ssl", "-L").Run() == nil {
+		return true
+	}
+
+	// Non-self-signed intermediate/sub-CA certs can trigger Apple's 825-day TLS
+	// leaf validity limit (CSSMERR_TP_CERT_SUSPENDED / OtherTrustValidityPeriod)
+	// under -p ssl even when properly anchored to an SSL-trusted root.
+	if cert.CheckSignatureFrom(cert) != nil {
+		out, err := exec.Command("/usr/bin/security", "verify-cert", "-c", tmpPath, "-p", "basic", "-P", "-L").Output()
+		if err != nil {
+			return false
+		}
+		chain, _ := parseCertificatesFromBytes(out)
+		if len(chain) >= 2 {
+			anchor := chain[len(chain)-1]
+			if !bytes.Equal(anchor.Raw, cert.Raw) {
+				return isDarwinCertSSLTrusted(anchor)
+			}
+			return false
+		}
+		if len(chain) == 1 {
+			vOut, _ := exec.Command("/usr/bin/security", "verify-cert", "-v", "-c", tmpPath, "-p", "ssl", "-L").CombinedOutput()
+			text := string(vOut)
+			return strings.Contains(text, "OtherTrustValidityPeriod") && !strings.Contains(text, "CSSMERR_TP_NOT_TRUSTED")
+		}
+	}
+	return false
+}
+
+// encodeCertsPEM encodes one or more X.509 certificates as canonical PEM.
+func encodeCertsPEM(certs []*x509.Certificate) []byte {
+	var buf bytes.Buffer
+	for _, c := range certs {
+		if c == nil || len(c.Raw) == 0 {
+			continue
+		}
+		_ = pem.Encode(&buf, &pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})
+	}
+	return buf.Bytes()
+}
+
+// certsVerifyLeafChain verifies whether candidateCerts (together with any
+// intermediates from the TLS handshake) form a valid signing chain to leaf.
+func certsVerifyLeafChain(leaf *x509.Certificate, handshakeIntermediates []*x509.Certificate, candidateCerts []*x509.Certificate) bool {
+	if leaf == nil || len(candidateCerts) == 0 {
+		return false
+	}
+	roots := x509.NewCertPool()
+	inter := x509.NewCertPool()
+	for _, c := range handshakeIntermediates {
+		if c != nil {
+			inter.AddCert(c)
+		}
+	}
+	hasSelfSigned := false
+	for _, c := range candidateCerts {
+		if c == nil {
+			continue
+		}
+		if c.CheckSignatureFrom(c) == nil {
+			roots.AddCert(c)
+			hasSelfSigned = true
+		} else {
+			inter.AddCert(c)
+		}
+	}
+	if !hasSelfSigned {
+		for _, c := range candidateCerts {
+			if c != nil {
+				roots.AddCert(c)
+			}
+		}
+	}
+	verifyTime := leaf.NotBefore
+	if !verifyTime.IsZero() {
+		verifyTime = verifyTime.Add(time.Second)
+	}
+	_, err := leaf.Verify(x509.VerifyOptions{
+		Roots:         roots,
+		Intermediates: inter,
+		CurrentTime:   verifyTime,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+	})
+	return err == nil
 }
 
 // parseCertificatesFromBytes decodes one or more X.509 certificates from PEM or
@@ -132,6 +320,12 @@ func parseCertificatesFromBytes(body []byte) ([]*x509.Certificate, []byte) {
 	var certs []*x509.Certificate
 	var pemBytes []byte
 	rest := body
+	if bytes.Contains(rest, []byte("-----END CERTIFICATE-----")) {
+		// Ensure BEGIN/END markers sit on their own lines (e.g., `security verify-cert -P`
+		// appends the next chain index immediately after `-----END CERTIFICATE-----`).
+		rest = bytes.ReplaceAll(rest, []byte("-----BEGIN CERTIFICATE-----"), []byte("\n-----BEGIN CERTIFICATE-----"))
+		rest = bytes.ReplaceAll(rest, []byte("-----END CERTIFICATE-----"), []byte("-----END CERTIFICATE-----\n"))
+	}
 	for {
 		var block *pem.Block
 		block, rest = pem.Decode(rest)
@@ -388,7 +582,8 @@ func fetchRootCA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	installed := isCertInSystemStore(ca)
+	certs, _ := parseCertificatesFromBytes(pemBytes)
+	installed := areCertsInstalledInSystemStore(certs, ca)
 	fingerprint := sha256.Sum256(ca.Raw)
 	render.JSON(w, r, render.M{
 		"success":   true,
@@ -543,7 +738,13 @@ func probeCert(proxyAddr, testHost, username, password string) (*CertCheckResult
 	}
 
 	leaf := certs[0]
-	systemRoots := buildVerifyRootPool()
+	// On macOS and Windows, verify against live native OS trust (SecTrust /
+	// Win32 CryptAPI) so stale entries in proxy_ca_bundle.pem or extraRootsPEM
+	// never mask an untrusted certificate.
+	var systemRoots *x509.CertPool
+	if runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
+		systemRoots = buildVerifyRootPool()
+	}
 
 	intermediates := x509.NewCertPool()
 	for _, c := range certs[1:] {
@@ -576,45 +777,53 @@ func probeCert(proxyAddr, testHost, username, password string) (*CertCheckResult
 
 	directCA, directPEM, err := fetchDirectCA(proxyHost)
 	if err == nil && directCA != nil {
-		// Pre-check: If already installed in the system root store, do not show prompt / mark healthy
-		if isCertInSystemStore(directCA) {
-			log.Infoln("[check-cert] Root CA (%s) is already installed in system store", directCA.Subject.CommonName)
-			AddExtraRoot(directPEM)
+		directCerts, _ := parseCertificatesFromBytes(directPEM)
+		// Pre-check: only suppress the prompt if the full bundle is installed/trusted
+		// AND actually signs the intercepted leaf presented by the proxy.
+		if areCertsInstalledInSystemStore(directCerts, directCA) {
+			if certsVerifyLeafChain(leaf, certs[1:], directCerts) {
+				log.Infoln("[check-cert] Root CA (%s) is already installed in system store", directCA.Subject.CommonName)
+				AddExtraRoot(directPEM)
+				return &CertCheckResult{
+					Intercepted:  false,
+					BumpDetected: true,
+					Issuer:       certIssuerName(directCA.Issuer),
+					Subject:      certIssuerName(directCA.Subject),
+				}, false
+			}
+			log.Infoln("[check-cert] Direct CA endpoint (%s) is already trusted but did not sign leaf (%s); falling back to handshake CA", directCA.Subject.CommonName, leaf.Issuer.CommonName)
+		} else {
+			fingerprint := sha256.Sum256(directCA.Raw)
+			log.Infoln("[check-cert] Untrusted root CA detected via direct HTTP endpoint: %s", directCA.Subject.CommonName)
 			return &CertCheckResult{
-				Intercepted:  false,
+				Intercepted:  true,
 				BumpDetected: true,
 				Issuer:       certIssuerName(directCA.Issuer),
 				Subject:      certIssuerName(directCA.Subject),
+				NotBefore:    directCA.NotBefore.Format("2006-01-02"),
+				NotAfter:     directCA.NotAfter.Format("2006-01-02"),
+				SHA256:       fmt.Sprintf("%x", fingerprint),
+				PEM:          string(directPEM),
 			}, false
 		}
-
-		fingerprint := sha256.Sum256(directCA.Raw)
-		log.Infoln("[check-cert] Untrusted root CA detected via direct HTTP endpoint: %s", directCA.Subject.CommonName)
-		return &CertCheckResult{
-			Intercepted:  true,
-			BumpDetected: true,
-			Issuer:       certIssuerName(directCA.Issuer),
-			Subject:      certIssuerName(directCA.Subject),
-			NotBefore:    directCA.NotBefore.Format("2006-01-02"),
-			NotAfter:     directCA.NotAfter.Format("2006-01-02"),
-			SHA256:       fmt.Sprintf("%x", fingerprint),
-			PEM:          string(directPEM),
-		}, false
 	}
 
 	// Fallback 2: Proxy only exposes cert via TLS intercept (extract from handshake)
+	var handshakeCAs []*x509.Certificate
 	var issuingCA *x509.Certificate
 	if len(certs) > 1 {
-		issuingCA = certs[len(certs)-1]
+		handshakeCAs = certs[1:]
+		issuingCA = selectRootCA(handshakeCAs)
 	} else {
+		handshakeCAs = []*x509.Certificate{leaf}
 		issuingCA = leaf
 	}
+	handshakePEM := encodeCertsPEM(handshakeCAs)
 
-	// Pre-check for handshake cert against OS root store
-	if isCertInSystemStore(issuingCA) {
+	// Pre-check for handshake cert bundle against OS root store
+	if areCertsInstalledInSystemStore(handshakeCAs, issuingCA) {
 		log.Infoln("[check-cert] Handshake CA (%s) is already installed in system store", issuingCA.Subject.CommonName)
-		pemBlock := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: issuingCA.Raw})
-		AddExtraRoot(pemBlock)
+		AddExtraRoot(handshakePEM)
 		return &CertCheckResult{
 			Intercepted:  false,
 			BumpDetected: true,
@@ -623,7 +832,6 @@ func probeCert(proxyAddr, testHost, username, password string) (*CertCheckResult
 		}, false
 	}
 
-	pemBlock := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: issuingCA.Raw})
 	fingerprint := sha256.Sum256(issuingCA.Raw)
 
 	log.Infoln("[check-cert] Direct CA fetch failed (%v); MITM detected via %s TLS handshake: issuer=%s", err, testHost, issuingCA.Issuer.CommonName)
@@ -636,6 +844,6 @@ func probeCert(proxyAddr, testHost, username, password string) (*CertCheckResult
 		NotBefore:    issuingCA.NotBefore.Format("2006-01-02"),
 		NotAfter:     issuingCA.NotAfter.Format("2006-01-02"),
 		SHA256:       fmt.Sprintf("%x", fingerprint),
-		PEM:          string(pemBlock),
+		PEM:          string(handshakePEM),
 	}, false
 }

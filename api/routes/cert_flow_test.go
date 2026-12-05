@@ -3,13 +3,17 @@ package routes
 import (
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha1"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/pem"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -204,5 +208,134 @@ func TestBuildVerifyRootPool_IncludesExtraRoots(t *testing.T) {
 	pool := buildVerifyRootPool()
 	if _, err := ca.Verify(x509.VerifyOptions{Roots: pool}); err != nil {
 		t.Fatalf("expected CA added via AddExtraRoot to verify against buildVerifyRootPool: %v", err)
+	}
+}
+
+func TestIsDarwinCertSSLTrusted_RejectsUntrustedRoot(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS SecTrust verification test")
+	}
+	ca, _, err := generateTestCACert("Untrusted Ephemeral Test CA")
+	if err != nil {
+		t.Fatalf("generateTestCACert: %v", err)
+	}
+	if isDarwinCertSSLTrusted(ca) {
+		t.Fatalf("expected untrusted self-signed CA to return false from isDarwinCertSSLTrusted")
+	}
+	if isCertInSystemStore(ca) {
+		t.Fatalf("expected untrusted self-signed CA to return false from isCertInSystemStore")
+	}
+}
+
+func TestIsDarwinCertSSLTrusted_IntermediateChainedToTrustedRoot(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS SecTrust verification test")
+	}
+
+	// Untrusted intermediate signed by an untrusted root must be rejected.
+	rootKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	rootTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(100),
+		Subject:               pkix.Name{CommonName: "Untrusted Chain Root CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(48 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	rootDER, _ := x509.CreateCertificate(rand.Reader, rootTmpl, rootTmpl, &rootKey.PublicKey, rootKey)
+	rootCert, _ := x509.ParseCertificate(rootDER)
+
+	interKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	interTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(101),
+		Subject:               pkix.Name{CommonName: "Untrusted Long Intermediate CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(5 * 365 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	interDER, _ := x509.CreateCertificate(rand.Reader, interTmpl, rootCert, &interKey.PublicKey, rootKey)
+	interCert, _ := x509.ParseCertificate(interDER)
+
+	if isDarwinCertSSLTrusted(interCert) {
+		t.Fatalf("expected untrusted intermediate CA to return false from isDarwinCertSSLTrusted")
+	}
+
+	// If this machine has the real 5-year test-proxy Intercept CA anchored to
+	// trusted Congregatio Root CA in System.keychain, verify it succeeds despite
+	// Apple's 825-day -p ssl leaf validity warning.
+	out, err := exec.Command("/usr/bin/security", "find-certificate", "-c", "test-proxy Intercept CA", "-p", "/Library/Keychains/System.keychain").Output()
+	if err == nil && len(out) > 0 {
+		found, _ := parseCertificatesFromBytes(out)
+		if len(found) > 0 {
+			c := found[0]
+			sum := sha1.Sum(c.Raw)
+			if strings.Contains(darwinSystemKeychainThumbprints(), strings.ToUpper(hex.EncodeToString(sum[:]))) {
+				if !isDarwinCertSSLTrusted(c) {
+					t.Fatalf("expected intermediate %q anchored to trusted root to pass isDarwinCertSSLTrusted", c.Subject.CommonName)
+				}
+			}
+		}
+	}
+}
+
+func TestCertsVerifyLeafChain(t *testing.T) {
+	rootKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	rootTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(200),
+		Subject:               pkix.Name{CommonName: "Corporate Root A"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(48 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	rootADER, _ := x509.CreateCertificate(rand.Reader, rootTmpl, rootTmpl, &rootKey.PublicKey, rootKey)
+	rootA, _ := x509.ParseCertificate(rootADER)
+
+	interKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	interTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(201),
+		Subject:               pkix.Name{CommonName: "Corporate Inter A"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(48 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	interADER, _ := x509.CreateCertificate(rand.Reader, interTmpl, rootA, &interKey.PublicKey, rootKey)
+	interA, _ := x509.ParseCertificate(interADER)
+
+	leafKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(202),
+		Subject:      pkix.Name{CommonName: "www.example.com"},
+		DNSNames:     []string{"www.example.com"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	leafDER, _ := x509.CreateCertificate(rand.Reader, leafTmpl, interA, &leafKey.PublicKey, interKey)
+	leafA, _ := x509.ParseCertificate(leafDER)
+
+	rootB, _, err := generateTestCACert("Unrelated Root B")
+	if err != nil {
+		t.Fatalf("generateTestCACert: %v", err)
+	}
+
+	if !certsVerifyLeafChain(leafA, []*x509.Certificate{interA}, []*x509.Certificate{rootA}) {
+		t.Fatalf("expected matching rootA + handshake intermediate to verify leafA")
+	}
+	if !certsVerifyLeafChain(leafA, nil, []*x509.Certificate{interA, rootA}) {
+		t.Fatalf("expected [interA, rootA] bundle to verify leafA without handshake intermediates")
+	}
+	if !certsVerifyLeafChain(leafA, nil, []*x509.Certificate{interA}) {
+		t.Fatalf("expected standalone intermediate interA to verify leafA")
+	}
+	if certsVerifyLeafChain(leafA, []*x509.Certificate{interA, rootA}, []*x509.Certificate{rootB}) {
+		t.Fatalf("expected unrelated rootB not to verify leafA even if handshake included rootA")
 	}
 }
