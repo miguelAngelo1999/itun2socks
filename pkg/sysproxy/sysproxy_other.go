@@ -50,6 +50,8 @@ func clearEnvProxyPlatform() {}
 // setNodeExtraCAWithExtraPlatform is a no-op on unsupported platforms.
 func setNodeExtraCAWithExtraPlatform(_ []*x509.Certificate) string { return "" }
 
+func ensureCAEnvVarsPlatform() bool { return false }
+
 func checkCAEnvStatusPlatform() CAEnvStatus {
 	return CAEnvStatus{EnvConfigured: true}
 }

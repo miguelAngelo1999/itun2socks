@@ -909,6 +909,20 @@ func setNodeExtraCAWithExtraPlatform(extraCerts []*x509.Certificate) string {
 	return bundlePath
 }
 
+func ensureCAEnvVarsPlatform() bool {
+	bundlePath := CABundlePath()
+	exists, count := countPEMCertsInFile(bundlePath)
+	if !exists || count == 0 {
+		return false
+	}
+	for _, key := range AllCAEnvVars {
+		if _, err := runLaunchctlForConsoleUser("setenv", key, bundlePath); err != nil {
+			log.Debugln("[sysproxy] launchctl setenv %s: %v", key, err)
+		}
+	}
+	return true
+}
+
 func checkCAEnvStatusPlatform() CAEnvStatus {
 	bundlePath := CABundlePath()
 	exists, count := countPEMCertsInFile(bundlePath)

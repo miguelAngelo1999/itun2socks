@@ -55,11 +55,12 @@ func Start() error {
 	// latch so the data path attempts the upstream again.
 	blackbox.ClearAuthLatch()
 	// Export ALL macOS/Windows system-trusted CAs into the Node.js PEM bundle
-	// and point NODE_EXTRA_CA_CERTS at it — on EVERY mode (System/Mixed/TUN),
-	// so Node/Electron tools trust everything the OS trusts (plus lux's bumped
-	// CA) whenever the tunnel is up. System mode also does this via its own
-	// sysproxy.Set; this makes Mixed/TUN behave the same.
-	sysproxy.ExportCACertsAndSetEnv()
+	// and point NODE_EXTRA_CA_CERTS at it for TUN mode. System and Mixed modes
+	// already ran sysproxy.Set() inside client.Start(), so avoid repeating the
+	// full 240+ cert keychain scan and Verify() loop twice on startup.
+	if _, isTun := client.(*executor.TunClient); isTun {
+		sysproxy.ExportCACertsAndSetEnv()
+	}
 	// Start a health check loop that probes the active proxy (or PAC upstream)
 	// every 30 seconds instead of blindly dialing 8.8.8.8:53 on corporate LANs.
 	blackbox.StartHealthCheckDynamic(30*time.Second, resolveActiveHealthProxy)

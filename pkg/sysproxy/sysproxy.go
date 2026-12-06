@@ -170,6 +170,13 @@ func ExportCACertsAndSetEnv() {
 	_ = setNodeExtraCAWithExtraPlatform(nil)
 }
 
+// EnsureCAEnvVars quickly ensures AllCAEnvVars point to proxy_ca_bundle.pem
+// when the bundle already exists and is non-empty, without re-exporting all
+// OS certificates. Returns true if the bundle exists and env vars were set.
+func EnsureCAEnvVars() bool {
+	return ensureCAEnvVarsPlatform()
+}
+
 // ExportCACertsAndSetEnvWithExtra exports OS-trusted CAs plus any recently
 // installed extraCerts (preventing trustd/registry propagation races) into
 // proxy_ca_bundle.pem, configures AllCAEnvVars, and returns the bundle path.

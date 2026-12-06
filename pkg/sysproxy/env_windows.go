@@ -316,6 +316,27 @@ func setNodeExtraCAWithExtraPlatform(extraCerts []*x509.Certificate) string {
 	return bundlePath
 }
 
+func ensureCAEnvVarsPlatform() bool {
+	bundlePath := CABundlePath()
+	exists, count := countPEMCertsInFile(bundlePath)
+	if !exists || count == 0 {
+		return false
+	}
+	k, err := openUserKey(`Environment`, registry.SET_VALUE)
+	if err != nil {
+		log.Warnln("[sysproxy] open user Environment key: %v", err)
+		return false
+	}
+	defer k.Close()
+	for _, key := range AllCAEnvVars {
+		if err := k.SetStringValue(key, bundlePath); err != nil {
+			log.Debugln("[sysproxy] set %s: %v", key, err)
+		}
+	}
+	go broadcastEnvChange()
+	return true
+}
+
 func checkCAEnvStatusPlatform() CAEnvStatus {
 	bundlePath := CABundlePath()
 	exists, count := countPEMCertsInFile(bundlePath)

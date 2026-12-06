@@ -672,6 +672,17 @@ func evaluateRuntimeCertTrust(leaf *x509.Certificate, handshakeIntermediates []*
 			bundleTrusted = verifyChainAgainstPEMBundle(leaf, handshakeIntermediates, sni, data)
 		}
 	}
+	// If the CA is already in proxy_ca_bundle.pem and only session env vars
+	// weren't applied yet (e.g. startup/reboot race), populate them immediately
+	// so the UI doesn't flash a false "untrusted certificate" warning.
+	if bundleTrusted && !envReady {
+		if sysproxy.EnsureCAEnvVars() {
+			st = sysproxy.CheckCAEnvStatus()
+			missing = append([]string(nil), st.MissingEnvVars...)
+			missing = append(missing, st.MismatchedVars...)
+			envReady = st.EnvConfigured
+		}
+	}
 	issue = formatRuntimeTrustIssue(bundleTrusted, envReady, missing)
 	return bundleTrusted, envReady, missing, issue
 }
