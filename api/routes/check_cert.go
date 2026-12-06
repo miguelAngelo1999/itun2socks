@@ -28,7 +28,10 @@ import (
 	"github.com/igoogolx/itun2socks/internal/pac"
 	"github.com/igoogolx/itun2socks/pkg/clash/adapter"
 	"github.com/igoogolx/itun2socks/pkg/clash/component/dialer"
+	neturl "net/url"
+
 	"github.com/igoogolx/itun2socks/pkg/log"
+	"github.com/igoogolx/itun2socks/pkg/sysproxy"
 )
 
 func init() {
@@ -54,15 +57,20 @@ func AddExtraRoot(pemBytes []byte) {
 // is present — whether untrusted OR already trusted in the OS root store — so
 // the UI can still extract the organization name from Issuer cleanly.
 type CertCheckResult struct {
-	Intercepted  bool   `json:"intercepted"`
-	BumpDetected bool   `json:"bumpDetected"`
-	Issuer       string `json:"issuer"`
-	Subject      string `json:"subject"`
-	NotBefore    string `json:"notBefore"`
-	NotAfter     string `json:"notAfter"`
-	SHA256       string `json:"sha256"`
-	PEM          string `json:"pem"`
-	Error        string `json:"error,omitempty"`
+	Intercepted       bool     `json:"intercepted"`
+	BumpDetected      bool     `json:"bumpDetected"`
+	SystemTrusted     bool     `json:"systemTrusted"`
+	NodeBundleTrusted bool     `json:"nodeBundleTrusted"`
+	RuntimeEnvReady   bool     `json:"runtimeEnvReady"`
+	MissingEnvVars    []string `json:"missingEnvVars,omitempty"`
+	RuntimeTrustIssue string   `json:"runtimeTrustIssue,omitempty"`
+	Issuer            string   `json:"issuer"`
+	Subject           string   `json:"subject"`
+	NotBefore         string   `json:"notBefore"`
+	NotAfter          string   `json:"notAfter"`
+	SHA256            string   `json:"sha256"`
+	PEM               string   `json:"pem"`
+	Error             string   `json:"error,omitempty"`
 }
 
 // toLatin1UTF8 re-decodes a string that contains raw Latin-1 bytes as proper UTF-8.
@@ -487,6 +495,81 @@ func fetchDirectCA(proxyHost string) (*x509.Certificate, []byte, error) {
 	return nil, nil, fmt.Errorf("could not fetch CA from endpoints: %v", lastErr)
 }
 
+var defaultCertProbeTargets = []string{
+	"www.google.com:443",    // widely allowed even on strict corporate proxies
+	"www.microsoft.com:443", // widely allowed fallback
+	"example.com:443",       // IANA reserved fallback
+	"1.1.1.1:443",           // IP literal fallback (often blocked by policy, try last)
+}
+
+func probeCertTargetsForURL(testURL string) []string {
+	if strings.TrimSpace(testURL) == "" {
+		return defaultCertProbeTargets
+	}
+	u, err := neturl.Parse(strings.TrimSpace(testURL))
+	if err != nil || u.Scheme == "" {
+		return defaultCertProbeTargets
+	}
+	if strings.EqualFold(u.Scheme, "http") {
+		h := strings.ToLower(u.Hostname())
+		if h == "127.0.0.1" || h == "::1" || h == "localhost" {
+			// Explicit loopback plain-HTTP test target in unit tests.
+			return nil
+		}
+		return defaultCertProbeTargets
+	}
+	if strings.EqualFold(u.Scheme, "https") && u.Host != "" {
+		hostPort := u.Host
+		if !strings.Contains(hostPort, ":") {
+			hostPort = net.JoinHostPort(hostPort, "443")
+		}
+		h := strings.ToLower(u.Hostname())
+		if h == "127.0.0.1" || h == "::1" || h == "localhost" {
+			return []string{hostPort}
+		}
+		if hostPort != defaultCertProbeTargets[0] {
+			out := make([]string, 0, len(defaultCertProbeTargets)+1)
+			out = append(out, hostPort)
+			out = append(out, defaultCertProbeTargets...)
+			return out
+		}
+	}
+	return defaultCertProbeTargets
+}
+
+func probeCertWithTargets(proxyAddr, username, password string, targets []string, deadlineDur time.Duration) *CertCheckResult {
+	if len(targets) == 0 {
+		return nil
+	}
+	var lastErr string
+	deadline := time.Now().Add(deadlineDur)
+	for _, target := range targets {
+		if time.Now().After(deadline) {
+			lastErr = "certificate probe timed out"
+			break
+		}
+		result, dialFailed := probeCert(proxyAddr, target, username, password)
+		if dialFailed {
+			// Proxy TCP address itself is unreachable — no point repeating across targets.
+			lastErr = "connection failed"
+			break
+		}
+		if result == nil {
+			lastErr = "connection failed"
+			continue
+		}
+		if result.Error != "" && strings.Contains(result.Error, "407") {
+			return &CertCheckResult{Error: result.Error}
+		}
+		if result.Error != "" {
+			lastErr = result.Error
+			continue
+		}
+		return result
+	}
+	return &CertCheckResult{Error: "could not establish CONNECT tunnel through proxy: " + lastErr}
+}
+
 // checkCert connects through the configured proxy to capture the Squid MITM
 // certificate. The target host for CONNECT doesn't matter — Squid presents
 // its own TLS bump cert in the handshake regardless of destination. We try
@@ -515,50 +598,82 @@ func checkCert(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	proxyAddr := fmt.Sprintf("%s:%d", req.Server, req.Port)
-
-	targets := []string{
-		"www.google.com:443",    // widely allowed even on strict corporate proxies
-		"www.microsoft.com:443", // widely allowed fallback
-		"example.com:443",       // IANA reserved fallback
-		"1.1.1.1:443",           // IP literal fallback (often blocked by policy, try last)
-	}
-
-	var lastErr string
-	deadline := time.Now().Add(12 * time.Second)
-	for _, target := range targets {
-		if time.Now().After(deadline) {
-			lastErr = "certificate probe timed out"
-			break
-		}
-		result, dialFailed := probeCert(proxyAddr, target, req.Username, req.Password)
-		if dialFailed {
-			// Proxy TCP address itself is unreachable on all interfaces — no point
-			// repeating the same timeout across 4 targets.
-			lastErr = "connection failed"
-			break
-		}
-		if result == nil {
-			lastErr = "connection failed"
-			continue
-		}
-		if result.Error != "" && strings.Contains(result.Error, "407") {
-			// Proxy authentication rejected (HTTP 407) — stop trying, credentials are wrong.
-			// Note: HTTP 403 means a specific target host is blocked by policy, NOT bad
-			// credentials, so 403 must continue trying the remaining targets.
-			render.JSON(w, r, CertCheckResult{Error: result.Error})
-			return
-		}
-		if result.Error != "" {
-			lastErr = result.Error
-			continue
-		}
-		// Got a result (intercepted or not)
-		render.JSON(w, r, result)
+	proxyAddr := net.JoinHostPort(req.Server, fmt.Sprintf("%d", req.Port))
+	result := probeCertWithTargets(proxyAddr, req.Username, req.Password, defaultCertProbeTargets, 12*time.Second)
+	if result == nil {
+		render.JSON(w, r, CertCheckResult{Error: "could not establish CONNECT tunnel through proxy"})
 		return
 	}
+	render.JSON(w, r, result)
+}
 
-	render.JSON(w, r, CertCheckResult{Error: "could not establish CONNECT tunnel through proxy: " + lastErr})
+// verifyChainAgainstPEMBundle checks whether leaf verifies for sni against
+// the certificates present in bundlePEM (used to verify proxy_ca_bundle.pem for
+// Node.js, Electron, Python, OpenSSL, and curl).
+func verifyChainAgainstPEMBundle(leaf *x509.Certificate, handshakeIntermediates []*x509.Certificate, sni string, bundlePEM []byte) bool {
+	if leaf == nil || len(bundlePEM) == 0 {
+		return false
+	}
+	bundleCerts, _ := parseCertificatesFromBytes(bundlePEM)
+	if len(bundleCerts) == 0 {
+		return false
+	}
+	roots := x509.NewCertPool()
+	inter := x509.NewCertPool()
+	for _, c := range handshakeIntermediates {
+		if c != nil {
+			inter.AddCert(c)
+		}
+	}
+	for _, c := range bundleCerts {
+		if c == nil {
+			continue
+		}
+		roots.AddCert(c)
+		if c.CheckSignatureFrom(c) != nil {
+			inter.AddCert(c)
+		}
+	}
+	_, err := leaf.Verify(x509.VerifyOptions{
+		DNSName:       sni,
+		Roots:         roots,
+		Intermediates: inter,
+	})
+	return err == nil
+}
+
+func formatRuntimeTrustIssue(bundleTrusted, envReady bool, missing []string) string {
+	switch {
+	case !bundleTrusted && !envReady:
+		if len(missing) > 0 {
+			return fmt.Sprintf("Proxy CA missing from Node.js/Electron trust bundle and env vars not configured (%s)", strings.Join(missing, ", "))
+		}
+		return "Proxy CA missing from Node.js/Electron trust bundle and env vars not configured"
+	case !bundleTrusted:
+		return "Proxy CA not found in Node.js/Electron trust bundle (proxy_ca_bundle.pem)"
+	case !envReady:
+		if len(missing) > 0 {
+			return fmt.Sprintf("Node.js/Electron CA env vars not set (%s)", strings.Join(missing, ", "))
+		}
+		return "Node.js/Electron CA env vars not set"
+	default:
+		return ""
+	}
+}
+
+func evaluateRuntimeCertTrust(leaf *x509.Certificate, handshakeIntermediates []*x509.Certificate, sni string) (bundleTrusted bool, envReady bool, missing []string, issue string) {
+	st := sysproxy.CheckCAEnvStatus()
+	missing = append(missing, st.MissingEnvVars...)
+	missing = append(missing, st.MismatchedVars...)
+	envReady = st.EnvConfigured
+
+	if st.BundleExists && st.BundlePath != "" {
+		if data, err := os.ReadFile(st.BundlePath); err == nil && len(data) > 0 {
+			bundleTrusted = verifyChainAgainstPEMBundle(leaf, handshakeIntermediates, sni, data)
+		}
+	}
+	issue = formatRuntimeTrustIssue(bundleTrusted, envReady, missing)
+	return bundleTrusted, envReady, missing, issue
 }
 
 // fetchRootCA handles direct CA retrieval without requiring a full TLS probe.
@@ -757,24 +872,46 @@ func probeCert(proxyAddr, testHost, username, password string) (*CertCheckResult
 		Intermediates: intermediates,
 	})
 
+	proxyHost := proxyAddr
+	if h, _, err := net.SplitHostPort(proxyAddr); err == nil {
+		proxyHost = h
+	}
+
 	if verifyErr == nil {
 		bump := isTrustedBumpCert(leaf, verifiedChains, intermediates, sni)
+		bundleTrusted := true
+		envReady := true
+		var missing []string
+		var issue, repairPEM string
+		if bump {
+			bundleTrusted, envReady, missing, issue = evaluateRuntimeCertTrust(leaf, certs[1:], sni)
+			if !bundleTrusted || !envReady {
+				if len(verifiedChains) > 0 && len(verifiedChains[0]) > 1 {
+					repairPEM = string(encodeCertsPEM(verifiedChains[0][1:]))
+				} else if len(certs) > 1 {
+					repairPEM = string(encodeCertsPEM(certs[1:]))
+				} else if _, directPEM, dErr := fetchDirectCA(proxyHost); dErr == nil && len(directPEM) > 0 {
+					repairPEM = string(directPEM)
+				}
+			}
+		}
 		return &CertCheckResult{
-			Intercepted:  false,
-			BumpDetected: bump,
-			Issuer:       certIssuerName(leaf.Issuer),
-			Subject:      certIssuerName(leaf.Subject),
+			Intercepted:       false,
+			BumpDetected:      bump,
+			SystemTrusted:     true,
+			NodeBundleTrusted: bundleTrusted,
+			RuntimeEnvReady:   envReady,
+			MissingEnvVars:    missing,
+			RuntimeTrustIssue: issue,
+			PEM:               repairPEM,
+			Issuer:            certIssuerName(leaf.Issuer),
+			Subject:           certIssuerName(leaf.Subject),
 		}, false
 	}
 
 	// Leaf verification failed — attempt direct CA retrieval from upstream proxy host
 	// Primary: http://<proxy_host>/root-ca
 	// Fallback: http://<proxy_host>:9876/download/cas
-	proxyHost := proxyAddr
-	if h, _, err := net.SplitHostPort(proxyAddr); err == nil {
-		proxyHost = h
-	}
-
 	directCA, directPEM, err := fetchDirectCA(proxyHost)
 	if err == nil && directCA != nil {
 		directCerts, _ := parseCertificatesFromBytes(directPEM)
@@ -784,26 +921,43 @@ func probeCert(proxyAddr, testHost, username, password string) (*CertCheckResult
 			if certsVerifyLeafChain(leaf, certs[1:], directCerts) {
 				log.Infoln("[check-cert] Root CA (%s) is already installed in system store", directCA.Subject.CommonName)
 				AddExtraRoot(directPEM)
+				bundleTrusted, envReady, missing, issue := evaluateRuntimeCertTrust(leaf, certs[1:], sni)
+				var repairPEM string
+				if !bundleTrusted || !envReady {
+					repairPEM = string(directPEM)
+				}
 				return &CertCheckResult{
-					Intercepted:  false,
-					BumpDetected: true,
-					Issuer:       certIssuerName(directCA.Issuer),
-					Subject:      certIssuerName(directCA.Subject),
+					Intercepted:       false,
+					BumpDetected:      true,
+					SystemTrusted:     true,
+					NodeBundleTrusted: bundleTrusted,
+					RuntimeEnvReady:   envReady,
+					MissingEnvVars:    missing,
+					RuntimeTrustIssue: issue,
+					PEM:               repairPEM,
+					Issuer:            certIssuerName(directCA.Issuer),
+					Subject:           certIssuerName(directCA.Subject),
 				}, false
 			}
 			log.Infoln("[check-cert] Direct CA endpoint (%s) is already trusted but did not sign leaf (%s); falling back to handshake CA", directCA.Subject.CommonName, leaf.Issuer.CommonName)
 		} else {
 			fingerprint := sha256.Sum256(directCA.Raw)
+			envStatus := sysproxy.CheckCAEnvStatus()
+			missing := append(append([]string(nil), envStatus.MissingEnvVars...), envStatus.MismatchedVars...)
 			log.Infoln("[check-cert] Untrusted root CA detected via direct HTTP endpoint: %s", directCA.Subject.CommonName)
 			return &CertCheckResult{
-				Intercepted:  true,
-				BumpDetected: true,
-				Issuer:       certIssuerName(directCA.Issuer),
-				Subject:      certIssuerName(directCA.Subject),
-				NotBefore:    directCA.NotBefore.Format("2006-01-02"),
-				NotAfter:     directCA.NotAfter.Format("2006-01-02"),
-				SHA256:       fmt.Sprintf("%x", fingerprint),
-				PEM:          string(directPEM),
+				Intercepted:       true,
+				BumpDetected:      true,
+				SystemTrusted:     false,
+				NodeBundleTrusted: false,
+				RuntimeEnvReady:   envStatus.EnvConfigured,
+				MissingEnvVars:    missing,
+				Issuer:            certIssuerName(directCA.Issuer),
+				Subject:           certIssuerName(directCA.Subject),
+				NotBefore:         directCA.NotBefore.Format("2006-01-02"),
+				NotAfter:          directCA.NotAfter.Format("2006-01-02"),
+				SHA256:            fmt.Sprintf("%x", fingerprint),
+				PEM:               string(directPEM),
 			}, false
 		}
 	}
@@ -824,26 +978,43 @@ func probeCert(proxyAddr, testHost, username, password string) (*CertCheckResult
 	if areCertsInstalledInSystemStore(handshakeCAs, issuingCA) {
 		log.Infoln("[check-cert] Handshake CA (%s) is already installed in system store", issuingCA.Subject.CommonName)
 		AddExtraRoot(handshakePEM)
+		bundleTrusted, envReady, missing, issue := evaluateRuntimeCertTrust(leaf, certs[1:], sni)
+		var repairPEM string
+		if !bundleTrusted || !envReady {
+			repairPEM = string(handshakePEM)
+		}
 		return &CertCheckResult{
-			Intercepted:  false,
-			BumpDetected: true,
-			Issuer:       certIssuerName(issuingCA.Issuer),
-			Subject:      certIssuerName(issuingCA.Subject),
+			Intercepted:       false,
+			BumpDetected:      true,
+			SystemTrusted:     true,
+			NodeBundleTrusted: bundleTrusted,
+			RuntimeEnvReady:   envReady,
+			MissingEnvVars:    missing,
+			RuntimeTrustIssue: issue,
+			PEM:               repairPEM,
+			Issuer:            certIssuerName(issuingCA.Issuer),
+			Subject:           certIssuerName(issuingCA.Subject),
 		}, false
 	}
 
 	fingerprint := sha256.Sum256(issuingCA.Raw)
+	envStatus := sysproxy.CheckCAEnvStatus()
+	missing := append(append([]string(nil), envStatus.MissingEnvVars...), envStatus.MismatchedVars...)
 
 	log.Infoln("[check-cert] Direct CA fetch failed (%v); MITM detected via %s TLS handshake: issuer=%s", err, testHost, issuingCA.Issuer.CommonName)
 
 	return &CertCheckResult{
-		Intercepted:  true,
-		BumpDetected: true,
-		Issuer:       certIssuerName(issuingCA.Issuer),
-		Subject:      certIssuerName(issuingCA.Subject),
-		NotBefore:    issuingCA.NotBefore.Format("2006-01-02"),
-		NotAfter:     issuingCA.NotAfter.Format("2006-01-02"),
-		SHA256:       fmt.Sprintf("%x", fingerprint),
-		PEM:          string(handshakePEM),
+		Intercepted:       true,
+		BumpDetected:      true,
+		SystemTrusted:     false,
+		NodeBundleTrusted: false,
+		RuntimeEnvReady:   envStatus.EnvConfigured,
+		MissingEnvVars:    missing,
+		Issuer:            certIssuerName(issuingCA.Issuer),
+		Subject:           certIssuerName(issuingCA.Subject),
+		NotBefore:         issuingCA.NotBefore.Format("2006-01-02"),
+		NotAfter:          issuingCA.NotAfter.Format("2006-01-02"),
+		SHA256:            fmt.Sprintf("%x", fingerprint),
+		PEM:               string(handshakePEM),
 	}, false
 }

@@ -10,9 +10,16 @@ import (
 	"encoding/pem"
 	"math/big"
 	"net"
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
+	"path/filepath"
+	"strconv"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/igoogolx/itun2socks/internal/configuration"
 	"runtime"
 	"strings"
 	"testing"
@@ -337,5 +344,174 @@ func TestCertsVerifyLeafChain(t *testing.T) {
 	}
 	if certsVerifyLeafChain(leafA, []*x509.Certificate{interA, rootA}, []*x509.Certificate{rootB}) {
 		t.Fatalf("expected unrelated rootB not to verify leafA even if handshake included rootA")
+	}
+}
+
+func TestVerifyChainAgainstPEMBundleAndFormatIssue(t *testing.T) {
+	rootKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	rootTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(300),
+		Subject:               pkix.Name{CommonName: "Bundle Root A"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(48 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	rootADER, _ := x509.CreateCertificate(rand.Reader, rootTmpl, rootTmpl, &rootKey.PublicKey, rootKey)
+	rootA, _ := x509.ParseCertificate(rootADER)
+
+	interKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	interTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(301),
+		Subject:               pkix.Name{CommonName: "Bundle Inter A"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(48 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	interADER, _ := x509.CreateCertificate(rand.Reader, interTmpl, rootA, &interKey.PublicKey, rootKey)
+	interA, _ := x509.ParseCertificate(interADER)
+
+	leafKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(302),
+		Subject:      pkix.Name{CommonName: "www.example.com"},
+		DNSNames:     []string{"www.example.com"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	leafDER, _ := x509.CreateCertificate(rand.Reader, leafTmpl, interA, &leafKey.PublicKey, interKey)
+	leafA, _ := x509.ParseCertificate(leafDER)
+
+	_, unrelatedPEM, _ := generateTestCACert("Unrelated Root C")
+	bundleWithInter := encodeCertsPEM([]*x509.Certificate{interA, rootA})
+	bundleRootOnly := encodeCertsPEM([]*x509.Certificate{rootA})
+
+	if !verifyChainAgainstPEMBundle(leafA, nil, "www.example.com", bundleWithInter) {
+		t.Fatalf("expected bundle containing intermediate + root to verify leafA")
+	}
+	if !verifyChainAgainstPEMBundle(leafA, []*x509.Certificate{interA}, "www.example.com", bundleRootOnly) {
+		t.Fatalf("expected root-only bundle + handshake intermediate to verify leafA")
+	}
+	if verifyChainAgainstPEMBundle(leafA, []*x509.Certificate{interA}, "www.example.com", unrelatedPEM) {
+		t.Fatalf("expected unrelated bundle NOT to verify leafA")
+	}
+	if verifyChainAgainstPEMBundle(leafA, nil, "www.example.com", nil) {
+		t.Fatalf("expected empty bundle NOT to verify leafA")
+	}
+
+	if msg := formatRuntimeTrustIssue(false, false, []string{"NODE_EXTRA_CA_CERTS"}); !strings.Contains(msg, "NODE_EXTRA_CA_CERTS") || !strings.Contains(msg, "trust bundle") {
+		t.Fatalf("unexpected diagnostic for both failures: %q", msg)
+	}
+	if msg := formatRuntimeTrustIssue(false, true, nil); !strings.Contains(msg, "proxy_ca_bundle.pem") {
+		t.Fatalf("unexpected diagnostic for missing bundle cert: %q", msg)
+	}
+	if msg := formatRuntimeTrustIssue(true, false, []string{"SSL_CERT_FILE"}); !strings.Contains(msg, "SSL_CERT_FILE") {
+		t.Fatalf("unexpected diagnostic for missing env vars: %q", msg)
+	}
+	if msg := formatRuntimeTrustIssue(true, true, nil); msg != "" {
+		t.Fatalf("expected empty issue when both bundle and env are healthy, got %q", msg)
+	}
+}
+
+func TestGetProxyDelay_RejectsUntrustedSystemCAEvenWhenInExtraRoots(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
+		t.Skip("native OS store trust enforcement check targets darwin/windows")
+	}
+
+	tlsTarget := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer tlsTarget.Close()
+
+	// Put tlsTarget's untrusted self-signed cert in extraRootsPEM so URLTest succeeds,
+	// proving finalizeDelayWithCertCheck STILL accuses missing system-wide OS trust.
+	extraRootsMu.Lock()
+	origExtra := append([]byte(nil), extraRootsPEM...)
+	extraRootsMu.Unlock()
+	t.Cleanup(func() {
+		extraRootsMu.Lock()
+		extraRootsPEM = origExtra
+		extraRootsMu.Unlock()
+	})
+	AddExtraRoot(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: tlsTarget.Certificate().Raw}))
+
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		dest, err := net.DialTimeout("tcp", r.Host, 2*time.Second)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		hj := w.(http.Hijacker)
+		clientConn, _, err := hj.Hijack()
+		if err != nil {
+			dest.Close()
+			return
+		}
+		_, _ = clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+		go func() {
+			defer dest.Close()
+			defer clientConn.Close()
+			_, _ = io.Copy(dest, clientConn)
+		}()
+		go func() {
+			defer dest.Close()
+			defer clientConn.Close()
+			_, _ = io.Copy(clientConn, dest)
+		}()
+	}))
+	defer proxySrv.Close()
+
+	host, portStr, err := net.SplitHostPort(proxySrv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("split host port: %v", err)
+	}
+	port, _ := strconv.Atoi(portStr)
+
+	tmpDir := t.TempDir()
+	configuration.SetConfigFilePath(filepath.Join(tmpDir, "config.json"))
+	const proxyID = "untrusted-system-ca-proxy"
+	if err := configuration.Write(configuration.Config{
+		Proxy: []map[string]any{
+			{
+				"id":     proxyID,
+				"name":   "Untrusted System CA Proxy",
+				"type":   "http",
+				"server": host,
+				"port":   port,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	prevURL := defaultDelayTestUrl
+	defaultDelayTestUrl = tlsTarget.URL
+	t.Cleanup(func() { defaultDelayTestUrl = prevURL })
+
+	r := chi.NewRouter()
+	r.Get("/delay/{proxyId}", getProxyDelay)
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/delay/"+proxyID, nil))
+	var resp struct {
+		Delay         int    `json:"delay"`
+		CertError     bool   `json:"certError"`
+		SystemTrusted *bool  `json:"systemTrusted"`
+		Error         string `json:"error"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v (%s)", err, w.Body.String())
+	}
+	if resp.Delay != -1 || !resp.CertError || resp.SystemTrusted == nil || *resp.SystemTrusted {
+		t.Fatalf("expected delay=-1 certError=true systemTrusted=false, got: %s", w.Body.String())
 	}
 }

@@ -25,6 +25,7 @@ import (
 	"github.com/igoogolx/itun2socks/pkg/clash/component/dialer"
 	C "github.com/igoogolx/itun2socks/pkg/clash/constant"
 	"github.com/igoogolx/itun2socks/pkg/log"
+	"github.com/igoogolx/itun2socks/pkg/sysproxy"
 )
 
 var (
@@ -50,6 +51,7 @@ func proxyRouter() http.Handler {
 	r.Post("/check-cert", checkCert)
 	r.Post("/fetch-root-ca", fetchRootCA)
 	r.Post("/install-cert", installCert)
+	r.Post("/sync-ca-env", syncCAEnv)
 	r.Get("/{proxyId}/pac-rules", getPACRules)
 	r.Get("/{proxyId}/pac-upstream", getPACUpstream)
 	r.Post("/{proxyId}/pac-test", testPACUrl)
@@ -201,6 +203,8 @@ func getProxyDelay(w http.ResponseWriter, r *http.Request) {
 	// mutating global dialer.DefaultInterface (which would race with concurrent
 	// delay tests and live DIRECT traffic).
 	delay, _, err := p.URLTest(ctx, url, dialer.WithInterface(""), dialer.WithMultiIfaceFallback(true))
+	username, _ := proxyOption["username"].(string)
+	password, _ := proxyOption["password"].(string)
 	if err != nil {
 		errStr := err.Error()
 		isCertErr := strings.Contains(errStr, "x509") ||
@@ -209,8 +213,6 @@ func getProxyDelay(w http.ResponseWriter, r *http.Request) {
 		isAuthErr := isProxyAuthFailure(errStr)
 		server, _ := proxyOption["server"].(string)
 		pacUrl, _ := proxyOption["pacUrl"].(string)
-		username, _ := proxyOption["username"].(string)
-		password, _ := proxyOption["password"].(string)
 		proxyType, _ := proxyOption["type"].(string)
 
 		// Never mask a certificate error or an explicit authentication error (HTTP 407):
@@ -231,7 +233,7 @@ func getProxyDelay(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				if reachable {
-					render.JSON(w, r, render.M{"delay": 0, "pacOnly": true})
+					finalizeDelayWithCertCheck(w, r, proxyId, proxyOption, 0, true, url, username, password)
 					return
 				}
 			} else if server != "" && proxyType == "http" && isPolicyBlockHTTPStatus(errStr) {
@@ -251,33 +253,155 @@ func getProxyDelay(w http.ResponseWriter, r *http.Request) {
 						return
 					}
 					if ok {
-						proxyOption["delay"] = probeMs
-						_ = configuration.UpdateProxy(proxyId, proxyOption)
-						render.JSON(w, r, render.M{"delay": probeMs})
+						finalizeDelayWithCertCheck(w, r, proxyId, proxyOption, uint16(probeMs), false, url, username, password)
 						return
 					}
 				}
 			}
 		}
 
-		render.JSON(w, r, render.M{
+		resp := render.M{
 			"delay":     -1,
 			"certError": isCertErr,
 			"authError": isAuthErr,
 			"error":     errStr,
+		}
+		if isCertErr {
+			envStatus := sysproxy.CheckCAEnvStatus()
+			missing := append(append([]string(nil), envStatus.MissingEnvVars...), envStatus.MismatchedVars...)
+			resp["systemTrusted"] = false
+			resp["nodeBundleTrusted"] = false
+			resp["runtimeEnvReady"] = envStatus.EnvConfigured
+			if len(missing) > 0 {
+				resp["missingEnvVars"] = missing
+			}
+		}
+		render.JSON(w, r, resp)
+		return
+	}
+	finalizeDelayWithCertCheck(w, r, proxyId, proxyOption, delay, false, url, username, password)
+}
+
+func syncCAEnv(w http.ResponseWriter, r *http.Request) {
+	sysproxy.ExportCACertsAndSetEnv()
+	st := sysproxy.CheckCAEnvStatus()
+	render.JSON(w, r, render.M{
+		"success": true,
+		"caEnv":   st,
+	})
+}
+
+func resolveDelayCertProbeTarget(proxyId string, proxyOption map[string]any, testURL, username, password string) (server string, port int, outUser, outPass string, ok bool) {
+	proxyType, _ := proxyOption["type"].(string)
+	srv, _ := proxyOption["server"].(string)
+	srv = strings.TrimSpace(srv)
+	pacUrl, _ := proxyOption["pacUrl"].(string)
+	pacUrl = strings.TrimSpace(pacUrl)
+	if srv != "" && strings.EqualFold(proxyType, "http") {
+		p := proxyPortFromOption(proxyOption)
+		if p > 0 {
+			return srv, p, username, password, true
+		}
+	}
+	if srv == "" && pacUrl != "" {
+		host := ""
+		if u, err := neturl.Parse(testURL); err == nil {
+			host = u.Hostname()
+		}
+		directive, hasPAC, timedOut := pac.DefaultRegistry.EvalDirective(proxyId, testURL, host)
+		if hasPAC && !timedOut {
+			for _, d := range pac.ParseDirectives(directive) {
+				if d.IsDirect() || d.Scheme != "http" {
+					continue
+				}
+				p, err := strconv.Atoi(d.Port)
+				if err == nil && d.Host != "" && p > 0 {
+					return d.Host, p, username, password, true
+				}
+			}
+		}
+	}
+	return "", 0, "", "", false
+}
+
+func finalizeDelayWithCertCheck(
+	w http.ResponseWriter,
+	r *http.Request,
+	proxyId string,
+	proxyOption map[string]any,
+	delay uint16,
+	pacOnly bool,
+	testURL, username, password string,
+) {
+	bumpDetected := false
+	if srv, port, user, pass, ok := resolveDelayCertProbeTarget(proxyId, proxyOption, testURL, username, password); ok {
+		targets := probeCertTargetsForURL(testURL)
+		if len(targets) > 0 {
+			certRes := probeCertWithTargets(net.JoinHostPort(srv, strconv.Itoa(port)), user, pass, targets, 6*time.Second)
+			if certRes != nil && certRes.Error == "" {
+				bumpDetected = certRes.BumpDetected
+				if certRes.Intercepted || !certRes.SystemTrusted {
+					issuerLabel := strings.TrimSpace(certRes.Issuer)
+					msg := "Proxy certificate not trusted system-wide"
+					if issuerLabel != "" {
+						msg = fmt.Sprintf("Proxy certificate not trusted system-wide (%s)", issuerLabel)
+					}
+					render.JSON(w, r, render.M{
+						"delay":             -1,
+						"certError":         true,
+						"authError":         false,
+						"systemTrusted":     false,
+						"nodeBundleTrusted": certRes.NodeBundleTrusted,
+						"runtimeEnvReady":   certRes.RuntimeEnvReady,
+						"missingEnvVars":    certRes.MissingEnvVars,
+						"bumpDetected":      certRes.BumpDetected,
+						"error":             msg,
+					})
+					return
+				}
+				if certRes.BumpDetected && (!certRes.NodeBundleTrusted || !certRes.RuntimeEnvReady) {
+					msg := certRes.RuntimeTrustIssue
+					if msg == "" {
+						msg = "Node.js/Electron certificate trust not configured"
+					}
+					render.JSON(w, r, render.M{
+						"delay":             -1,
+						"certError":         true,
+						"authError":         false,
+						"systemTrusted":     true,
+						"nodeBundleTrusted": certRes.NodeBundleTrusted,
+						"runtimeEnvReady":   certRes.RuntimeEnvReady,
+						"missingEnvVars":    certRes.MissingEnvVars,
+						"bumpDetected":      true,
+						"error":             msg,
+					})
+					return
+				}
+			}
+		}
+	}
+	if pacOnly {
+		render.JSON(w, r, render.M{
+			"delay":             0,
+			"pacOnly":           true,
+			"systemTrusted":     true,
+			"nodeBundleTrusted": true,
+			"runtimeEnvReady":   true,
+			"bumpDetected":      bumpDetected,
 		})
 		return
 	}
 	proxyOption["delay"] = delay
-	err = configuration.UpdateProxy(proxyId, proxyOption)
-	if err != nil {
-		render.JSON(w, r, render.M{
-			"delay": -1,
-		})
+	if err := configuration.UpdateProxy(proxyId, proxyOption); err != nil {
+		render.JSON(w, r, render.M{"delay": -1})
 		return
 	}
 	render.JSON(w, r, render.M{
-		"delay": delay,
+		"delay":             delay,
+		"systemTrusted":     true,
+		"nodeBundleTrusted": true,
+		"runtimeEnvReady":   true,
+		"bumpDetected":      bumpDetected,
 	})
 }
 

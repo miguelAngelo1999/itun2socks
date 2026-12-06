@@ -299,3 +299,74 @@ func TestFilterTrustedDarwinCerts(t *testing.T) {
 		}
 	}
 }
+
+func TestCAEnvVarListsIncludeNodeAndRuntimes(t *testing.T) {
+	needAll := map[string]bool{
+		"NODE_EXTRA_CA_CERTS": false,
+		"SSL_CERT_FILE":       false,
+		"REQUESTS_CA_BUNDLE":  false,
+		"CURL_CA_BUNDLE":      false,
+		"DENO_CERT":           false,
+		"AWS_CA_BUNDLE":       false,
+	}
+	for _, k := range AllCAEnvVars {
+		if _, ok := needAll[k]; ok {
+			needAll[k] = true
+		}
+	}
+	for k, seen := range needAll {
+		if !seen {
+			t.Errorf("AllCAEnvVars missing %s", k)
+		}
+	}
+	needReq := map[string]bool{
+		"NODE_EXTRA_CA_CERTS": false,
+		"SSL_CERT_FILE":       false,
+		"REQUESTS_CA_BUNDLE":  false,
+		"CURL_CA_BUNDLE":      false,
+	}
+	for _, k := range RequiredCAEnvVars {
+		if _, ok := needReq[k]; ok {
+			needReq[k] = true
+		}
+	}
+	for k, seen := range needReq {
+		if !seen {
+			t.Errorf("RequiredCAEnvVars missing %s", k)
+		}
+	}
+}
+
+func TestFilterTrustedDarwinCerts_KeepsAdminTrustedAndExcludesDenied(t *testing.T) {
+	now := time.Now()
+	future := now.Add(48 * time.Hour)
+
+	appleRoot, _ := makeTestCert(t, "Apple Built-In", true, future, nil, nil)
+	adminRoot, _ := makeTestCert(t, "Admin Trusted Long Root", true, future, nil, nil)
+	adminDenied, _ := makeTestCert(t, "Admin Explicitly Denied", true, future, nil, nil)
+
+	adminRootFP := certSHA1Hex(adminRoot)
+	adminDeniedFP := certSHA1Hex(adminDenied)
+
+	// Simulate merged admin-domain + user-domain trust map where adminTrusted
+	// CAs are included even when isOSTrusted callback returns false.
+	got := filterTrustedDarwinCerts(
+		[]*x509.Certificate{appleRoot},
+		[]*x509.Certificate{adminRoot, adminDenied},
+		map[string]bool{adminRootFP: true},
+		map[string]bool{adminDeniedFP: true},
+		now,
+		func(_ *x509.Certificate) bool { return false },
+	)
+
+	kept := make(map[string]bool)
+	for _, c := range got {
+		kept[certSHA1Hex(c)] = true
+	}
+	if !kept[adminRootFP] {
+		t.Errorf("expected admin-trusted root to be preserved in bundle")
+	}
+	if kept[adminDeniedFP] {
+		t.Errorf("expected denied cert to be excluded from bundle")
+	}
+}

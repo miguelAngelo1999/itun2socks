@@ -35,7 +35,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/igoogolx/itun2socks/internal/constants"
 	"github.com/igoogolx/itun2socks/pkg/log"
 )
 
@@ -396,6 +395,30 @@ func consoleUserName() string {
 	return name
 }
 
+func consoleUserUID() (string, error) {
+	name := consoleUserName()
+	if name == "" {
+		return "", fmt.Errorf("no console user")
+	}
+	u, err := user.Lookup(name)
+	if err != nil || strings.TrimSpace(u.Uid) == "" {
+		return "", fmt.Errorf("lookup console user %s: %v", name, err)
+	}
+	return strings.TrimSpace(u.Uid), nil
+}
+
+// runLaunchctlForConsoleUser targets the active GUI user's launchd domain even
+// when lux_core runs as root via PrivilegedHelperTools/LaunchDaemon.
+func runLaunchctlForConsoleUser(args ...string) ([]byte, error) {
+	if os.Geteuid() == 0 {
+		if uid, err := consoleUserUID(); err == nil && uid != "" {
+			fullArgs := append([]string{"asuser", uid, "/bin/launchctl"}, args...)
+			return exec.Command("/bin/launchctl", fullArgs...).Output()
+		}
+	}
+	return exec.Command("/bin/launchctl", args...).Output()
+}
+
 // consoleUserLoginKeychains returns the login keychain files of the logged-in
 // GUI user (not root). Uses SUDO_USER when lux_core was started through sudo,
 // otherwise the owner of /dev/console. Missing files are skipped.
@@ -608,13 +631,19 @@ func loadDarwinUserTrustSettings() (trustedSHA1 map[string]bool, deniedSHA1 map[
 		return data
 	}
 
-	// Admin domain (-d): collect explicit Deny overrides.
+	// Admin domain (-d): collect explicit Deny overrides AND admin-trusted CAs
+	// (corporate roots / trustAsRoot intermediates).
 	if adminData := exportFile(func(p string) error {
 		return exec.Command("/usr/bin/security", "trust-settings-export", "-d", p).Run()
 	}); len(adminData) > 0 {
-		_, adminDenied := parseDarwinTrustSettingsXML(adminData)
+		adminTrusted, adminDenied := parseDarwinTrustSettingsXML(adminData)
 		for k := range adminDenied {
 			deniedSHA1[k] = true
+		}
+		for k := range adminTrusted {
+			if !deniedSHA1[k] {
+				trustedSHA1[k] = true
+			}
 		}
 	}
 
@@ -774,8 +803,11 @@ func filterTrustedDarwinCerts(
 // stale keychain entries never mask untrusted MITM interception.
 //
 // Returns the path to the written bundle, or "" on failure.
-func exportProxyCACerts() string {
-	bundlePath := filepath.Join(constants.Path.HomeDir(), "proxy_ca_bundle.pem")
+func exportProxyCACertsWithExtra(extraCerts []*x509.Certificate) string {
+	bundlePath := CABundlePath()
+	if bundlePath == "" {
+		return ""
+	}
 
 	appleOut, err := exec.Command("/usr/bin/security", "find-certificate", "-a", "-p", "/System/Library/Keychains/SystemRootCertificates.keychain").Output()
 	var appleRoots []*x509.Certificate
@@ -813,6 +845,23 @@ func exportProxyCACerts() string {
 		},
 	)
 
+	seenFP := make(map[string]bool, len(trustedCerts))
+	for _, c := range trustedCerts {
+		if c != nil {
+			seenFP[certSHA1Hex(c)] = true
+		}
+	}
+	for _, c := range extraCerts {
+		if c == nil || len(c.Raw) == 0 {
+			continue
+		}
+		fp := certSHA1Hex(c)
+		if !seenFP[fp] {
+			seenFP[fp] = true
+			trustedCerts = append(trustedCerts, c)
+		}
+	}
+
 	var buf bytes.Buffer
 	for _, c := range trustedCerts {
 		_ = pem.Encode(&buf, &pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})
@@ -821,75 +870,96 @@ func exportProxyCACerts() string {
 		log.Warnln("[sysproxy] exportProxyCACerts: no trusted certs found, skipping bundle")
 		return ""
 	}
-	if err := os.MkdirAll(filepath.Dir(bundlePath), 0755); err != nil {
-		log.Warnln("[sysproxy] exportProxyCACerts: mkdir failed: %v", err)
-		return ""
-	}
-	if err := os.WriteFile(bundlePath, buf.Bytes(), 0644); err != nil {
-		log.Warnln("[sysproxy] exportProxyCACerts: write failed: %v", err)
+	if err := writeFileAtomic(bundlePath, buf.Bytes(), 0644); err != nil {
+		log.Warnln("[sysproxy] exportProxyCACerts: atomic write failed: %v", err)
 		return ""
 	}
 	log.Infoln("[sysproxy] exported %d trusted certs to %s", len(trustedCerts), bundlePath)
 	return bundlePath
 }
 
-// caBundleEnvVars lists the CA bundle environment variables set to
-// proxy_ca_bundle.pem so Node/Electron, OpenSSL/Go, Python requests, and curl
-// all trust the macOS Keychain roots (including corporate CAs and Lux MITM CA).
-var caBundleEnvVars = []string{
-	"NODE_EXTRA_CA_CERTS",
-	"SSL_CERT_FILE",
-	"REQUESTS_CA_BUNDLE",
-	"CURL_CA_BUNDLE",
-}
-
-// setEnvProxyPlatform sets HTTP(S)_PROXY/ALL_PROXY and CA bundle env vars in
-// the GUI session environment via `launchctl setenv`.
+// setEnvProxyPlatform sets HTTP(S)_PROXY/ALL_PROXY, NO_PROXY, and CA bundle env
+// vars in the console user's GUI launchd session.
 func setEnvProxyPlatform(addr string) {
 	url := "http://" + addr
+	const noProxy = "localhost,127.0.0.1,::1,10.255.0.1,*.local"
 	for _, key := range envProxyVars {
-		if err := exec.Command("launchctl", "setenv", key, url).Run(); err != nil {
+		if _, err := runLaunchctlForConsoleUser("setenv", key, url); err != nil {
 			log.Debugln("[sysproxy] launchctl setenv %s: %v", key, err)
 		}
 	}
-	setNodeExtraCAPlatform()
+	for _, key := range []string{"NO_PROXY", "no_proxy"} {
+		_, _ = runLaunchctlForConsoleUser("setenv", key, noProxy)
+	}
+	_ = setNodeExtraCAWithExtraPlatform(nil)
 	log.Infoln("[sysproxy] set env proxy to %s", url)
 }
 
-// setNodeExtraCAPlatform exports ALL macOS system-trusted CAs into the PEM
-// bundle and points CA bundle env vars (Node/Python/OpenSSL/curl) at it.
-// Separated from the proxy-env setter so the manager can call it on every
-// mode's connect, not just System.
-func setNodeExtraCAPlatform() {
-	if bundlePath := exportProxyCACerts(); bundlePath != "" {
-		for _, key := range caBundleEnvVars {
-			if err := exec.Command("launchctl", "setenv", key, bundlePath).Run(); err != nil {
-				log.Debugln("[sysproxy] launchctl setenv %s: %v", key, err)
-			}
-		}
-		log.Infoln("[sysproxy] CA bundle env vars (%s) → %s", strings.Join(caBundleEnvVars, ", "), bundlePath)
+func setNodeExtraCAWithExtraPlatform(extraCerts []*x509.Certificate) string {
+	bundlePath := exportProxyCACertsWithExtra(extraCerts)
+	if bundlePath == "" {
+		return ""
 	}
+	for _, key := range AllCAEnvVars {
+		if _, err := runLaunchctlForConsoleUser("setenv", key, bundlePath); err != nil {
+			log.Debugln("[sysproxy] launchctl setenv %s: %v", key, err)
+		}
+	}
+	log.Infoln("[sysproxy] CA bundle env vars (%s) → %s", strings.Join(AllCAEnvVars, ", "), bundlePath)
+	return bundlePath
+}
+
+func checkCAEnvStatusPlatform() CAEnvStatus {
+	bundlePath := CABundlePath()
+	exists, count := countPEMCertsInFile(bundlePath)
+	st := CAEnvStatus{
+		BundlePath:      bundlePath,
+		BundleExists:    exists,
+		BundleCertCount: count,
+	}
+	if !exists || count == 0 {
+		st.MissingEnvVars = append([]string(nil), RequiredCAEnvVars...)
+		return st
+	}
+	cleanBundle := filepath.Clean(bundlePath)
+	for _, key := range RequiredCAEnvVars {
+		out, err := runLaunchctlForConsoleUser("getenv", key)
+		val := strings.TrimSpace(string(out))
+		if err != nil || val == "" {
+			st.MissingEnvVars = append(st.MissingEnvVars, key)
+			continue
+		}
+		if filepath.Clean(val) != cleanBundle {
+			st.MismatchedVars = append(st.MismatchedVars, key)
+		}
+	}
+	st.EnvConfigured = len(st.MissingEnvVars) == 0 && len(st.MismatchedVars) == 0
+	return st
 }
 
 // clearNodeExtraCAPlatform removes all CA bundle env vars from the GUI session.
 func clearNodeExtraCAPlatform() {
-	for _, key := range caBundleEnvVars {
-		_ = exec.Command("launchctl", "unsetenv", key).Run()
+	for _, key := range AllCAEnvVars {
+		_, _ = runLaunchctlForConsoleUser("unsetenv", key)
 	}
 }
 
-// clearEnvProxyPlatform removes the env vars set by setEnvProxyPlatform.
+// clearEnvProxyPlatform removes proxy routing env vars from the GUI session.
+// Valid CA bundle env vars are preserved when proxy_ca_bundle.pem exists so
+// already-trusted certs stay active across off/on cycles.
 func clearEnvProxyPlatform() {
 	keys := append([]string{}, envProxyVars...)
-	keys = append(keys, caBundleEnvVars...)
 	keys = append(keys,
-		// Legacy: unset even if we stopped setting them.
+		"NO_PROXY", "no_proxy",
 		"NODE_TLS_REJECT_UNAUTHORIZED", "NODE_OPTIONS",
 	)
-	for _, key := range keys {
-		_ = exec.Command("launchctl", "unsetenv", key).Run()
+	if exists, count := countPEMCertsInFile(CABundlePath()); !exists || count == 0 {
+		keys = append(keys, AllCAEnvVars...)
 	}
-	log.Infoln("[sysproxy] cleared env proxy and CA trust vars")
+	for _, key := range keys {
+		_, _ = runLaunchctlForConsoleUser("unsetenv", key)
+	}
+	log.Infoln("[sysproxy] cleared env proxy vars")
 }
 
 // getAllNetworkServices returns all ENABLED network services reported by

@@ -16,7 +16,10 @@
 
 package sysproxy
 
-import "errors"
+import (
+	"crypto/x509"
+	"errors"
+)
 
 // SetProxy does nothing on unsupported platforms.
 func SetWebProxy(ip string, port string, _ string) error {
@@ -44,8 +47,12 @@ func setEnvProxyPlatform(_ string) {}
 // clearEnvProxyPlatform is a no-op on unsupported platforms.
 func clearEnvProxyPlatform() {}
 
-// setNodeExtraCAPlatform is a no-op on unsupported platforms.
-func setNodeExtraCAPlatform() {}
+// setNodeExtraCAWithExtraPlatform is a no-op on unsupported platforms.
+func setNodeExtraCAWithExtraPlatform(_ []*x509.Certificate) string { return "" }
+
+func checkCAEnvStatusPlatform() CAEnvStatus {
+	return CAEnvStatus{EnvConfigured: true}
+}
 
 // clearNodeExtraCAPlatform is a no-op on unsupported platforms.
 func clearNodeExtraCAPlatform() {}

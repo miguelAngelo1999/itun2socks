@@ -1,8 +1,14 @@
 package sysproxy
 
 import (
+	"crypto/x509"
+	"encoding/pem"
 	"net"
+	"os"
+	"path/filepath"
 	"sync"
+
+	"github.com/igoogolx/itun2socks/internal/constants"
 )
 
 // extraBypass holds OS-proxy exception entries derived from the user's DIRECT
@@ -95,21 +101,89 @@ func clearEnvProxy() {
 	clearEnvProxyPlatform()
 }
 
-// ExportCACertsAndSetEnv writes ALL macOS system-trusted CA certificates into
-// the Node.js PEM bundle and points NODE_EXTRA_CA_CERTS at it — on EVERY proxy
-// mode (System/Mixed/TUN), not just System. The per-mode system-proxy path
-// already does this for System mode via setEnvProxy; this exported entry lets
-// the manager do it on connect for all modes so Node/Electron tools (Antigravity,
-// VS Code, npm, …) trust everything the OS trusts (plus lux's own bumped CA,
-// which lives in the System keychain) whenever the tunnel is up.
-//
-// No-op on platforms without a system keychain export (handled by the per-OS
-// setNodeExtraCAPlatform implementation).
-func ExportCACertsAndSetEnv() {
-	setNodeExtraCAPlatform()
+// RequiredCAEnvVars lists the core environment variables that Node.js,
+// Electron, OpenSSL, Go, Python requests, and curl read to trust custom CAs.
+var RequiredCAEnvVars = []string{
+	"NODE_EXTRA_CA_CERTS",
+	"SSL_CERT_FILE",
+	"REQUESTS_CA_BUNDLE",
+	"CURL_CA_BUNDLE",
 }
 
-// ClearCAEnv removes NODE_EXTRA_CA_CERTS (called on disconnect).
+// AllCAEnvVars lists all CA bundle environment variables Lux populates so
+// Node/Electron, OpenSSL/Go, Python, curl, Deno, and AWS CLI trust OS roots.
+var AllCAEnvVars = []string{
+	"NODE_EXTRA_CA_CERTS",
+	"SSL_CERT_FILE",
+	"REQUESTS_CA_BUNDLE",
+	"CURL_CA_BUNDLE",
+	"DENO_CERT",
+	"AWS_CA_BUNDLE",
+}
+
+// CAEnvStatus summarizes the state of proxy_ca_bundle.pem and the OS session
+// environment variables consumed by Node.js/Electron/Python/curl runtimes.
+type CAEnvStatus struct {
+	BundlePath      string   `json:"bundlePath"`
+	BundleExists    bool     `json:"bundleExists"`
+	BundleCertCount int      `json:"bundleCertCount"`
+	EnvConfigured   bool     `json:"envConfigured"`
+	MissingEnvVars  []string `json:"missingEnvVars,omitempty"`
+	MismatchedVars  []string `json:"mismatchedVars,omitempty"`
+}
+
+// CABundlePath returns the canonical path to Lux's combined proxy CA bundle.
+func CABundlePath() string {
+	home := constants.Path.HomeDir()
+	if home == "" {
+		return ""
+	}
+	return filepath.Join(home, "proxy_ca_bundle.pem")
+}
+
+func countPEMCertsInFile(path string) (bool, int) {
+	if path == "" {
+		return false, 0
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) == 0 {
+		return false, 0
+	}
+	count := 0
+	rest := data
+	for {
+		var blk *pem.Block
+		blk, rest = pem.Decode(rest)
+		if blk == nil {
+			break
+		}
+		if blk.Type == "CERTIFICATE" {
+			count++
+		}
+	}
+	return true, count
+}
+
+// ExportCACertsAndSetEnv exports OS-trusted CAs into proxy_ca_bundle.pem and
+// points AllCAEnvVars at it on EVERY proxy mode (System/Mixed/TUN).
+func ExportCACertsAndSetEnv() {
+	_ = setNodeExtraCAWithExtraPlatform(nil)
+}
+
+// ExportCACertsAndSetEnvWithExtra exports OS-trusted CAs plus any recently
+// installed extraCerts (preventing trustd/registry propagation races) into
+// proxy_ca_bundle.pem, configures AllCAEnvVars, and returns the bundle path.
+func ExportCACertsAndSetEnvWithExtra(extraCerts []*x509.Certificate) string {
+	return setNodeExtraCAWithExtraPlatform(extraCerts)
+}
+
+// CheckCAEnvStatus inspects proxy_ca_bundle.pem and RequiredCAEnvVars in the
+// interactive desktop session environment.
+func CheckCAEnvStatus() CAEnvStatus {
+	return checkCAEnvStatusPlatform()
+}
+
+// ClearCAEnv removes CA bundle env vars from the interactive session.
 func ClearCAEnv() {
 	clearNodeExtraCAPlatform()
 }

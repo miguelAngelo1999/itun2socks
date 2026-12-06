@@ -92,9 +92,11 @@ func installCert(w http.ResponseWriter, r *http.Request) {
 	// net_probe trust the new CA without restarting lux_core.
 	AddExtraRoot(canonicalPEM)
 
-	// Refresh proxy_ca_bundle.pem and CA env vars right away so Node/Electron/Python/Go
-	// tools trust the new CA immediately (even if tunnel is not started yet).
-	sysproxy.ExportCACertsAndSetEnv()
+	// Refresh proxy_ca_bundle.pem (including freshly installed certs to avoid
+	// macOS trustd propagation races) and CA env vars in the console user
+	// session so Node/Electron/Python/Go tools trust the CA immediately.
+	sysproxy.ExportCACertsAndSetEnvWithExtra(certs)
+	caStatus := sysproxy.CheckCAEnvStatus()
 
 	// Best-effort: configure Firefox to trust OS enterprise roots so Firefox
 	// accepts the installed CA without manual certificate import.
@@ -104,8 +106,12 @@ func installCert(w http.ResponseWriter, r *http.Request) {
 		log.Infoln("[install-cert] enabled Firefox Enterprise Roots: %v", updated)
 	}
 
-	log.Infoln("[install-cert] certificate installed successfully (%d cert(s))", len(certs))
-	render.JSON(w, r, render.M{"success": true})
+	log.Infoln("[install-cert] certificate installed successfully (%d cert(s)), envConfigured=%v bundleCerts=%d",
+		len(certs), caStatus.EnvConfigured, caStatus.BundleCertCount)
+	render.JSON(w, r, render.M{
+		"success": true,
+		"caEnv":   caStatus,
+	})
 }
 
 func installCertsWindows(certs []*x509.Certificate, rootCA *x509.Certificate) error {

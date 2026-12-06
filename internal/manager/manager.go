@@ -31,6 +31,7 @@ func Start() error {
 	}()
 	if GetIsStarted() {
 		log.Infoln("%s", log.FormatLog(log.ExecutorPrefix, "client is already started"))
+		sysproxy.ExportCACertsAndSetEnv()
 		return nil
 	}
 	client, err = executor.New()
