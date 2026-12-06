@@ -27,6 +27,28 @@ func UpdateDnsMap(local, remote cResolver.Resolver) {
 	dnsMap[constants.PolicyProxy] = remote
 }
 
+// FlushCaches purges Lux's internal domain map cache and any underlying resolver
+// caches. FakeIpPool is intentionally preserved so in-flight Fake-IP sockets are
+// not broken.
+func FlushCaches() {
+	ResetCache()
+	mux.RLock()
+	resolvers := []cResolver.Resolver{
+		dnsMap[constants.PolicyDirect],
+		dnsMap[constants.PolicyProxy],
+		cResolver.DefaultResolver,
+	}
+	mux.RUnlock()
+	for _, r := range resolvers {
+		if r == nil {
+			continue
+		}
+		if clearable, ok := r.(interface{ ClearCache() }); ok {
+			clearable.ClearCache()
+		}
+	}
+}
+
 // LookupLocalIPv4 resolves host via Lux's configured non-Fake-IP local DNS
 // client (bound to the physical NIC). Direct UDP relays call this so Fake-IP
 // resolution never loops through OS/Wintun Fake-IP DNS when hijackDns is on

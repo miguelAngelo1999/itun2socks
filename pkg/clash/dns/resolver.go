@@ -51,6 +51,13 @@ func (r *Resolver) GetServers() []string {
 	return servers
 }
 
+// ClearCache purges cached DNS responses in this resolver.
+func (r *Resolver) ClearCache() {
+	if r != nil && r.lruCache != nil {
+		r.lruCache.Clear()
+	}
+}
+
 // LookupIP request with TypeA and TypeAAAA, priority return TypeA
 func (r *Resolver) LookupIP(ctx context.Context, host string) (ip []net.IP, err error) {
 	ctx, cancel := context.WithCancel(ctx)

@@ -115,6 +115,7 @@ func Start(addr string, secret string) error {
 		r.Mount("/config", configRouter())
 		r.Mount("/mitm", mitmRouter())
 		r.Mount("/luxwig", luxwigRouter())
+		r.Mount("/recovery", recoveryRouter())
 	})
 	go FileServer(r)
 	err := http.ListenAndServe(addr, r)

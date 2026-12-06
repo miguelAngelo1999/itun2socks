@@ -198,6 +198,21 @@ func (c *LruCache) Delete(key any) {
 	c.mu.Unlock()
 }
 
+// Clear removes all entries from the cache, firing onEvict callbacks if set.
+func (c *LruCache) Clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.onEvict != nil {
+		for le := c.lru.Front(); le != nil; le = le.Next() {
+			e := le.Value.(*entry)
+			c.onEvict(e.key, e.value)
+		}
+	}
+	c.lru = list.New()
+	c.cache = make(map[any]*list.Element)
+}
+
 func (c *LruCache) maybeDeleteOldest() {
 	if !c.staleReturn && c.maxAge > 0 {
 		now := time.Now().Unix()

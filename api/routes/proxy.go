@@ -284,6 +284,9 @@ func getProxyDelay(w http.ResponseWriter, r *http.Request) {
 
 func syncCAEnv(w http.ResponseWriter, r *http.Request) {
 	sysproxy.ExportCACertsAndSetEnv()
+	if _, err := sysproxy.EnsureFirefoxEnterpriseRoots(); err != nil {
+		log.Warnln("[recovery] EnsureFirefoxEnterpriseRoots failed: %v", err)
+	}
 	st := sysproxy.CheckCAEnvStatus()
 	render.JSON(w, r, render.M{
 		"success": true,
