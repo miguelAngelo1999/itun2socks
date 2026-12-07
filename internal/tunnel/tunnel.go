@@ -113,8 +113,10 @@ func isNoiseProxyResetTarget(target string) bool {
 	}
 	switch strings.ToLower(strings.TrimSuffix(host, ".")) {
 	case "ipv6.msftconnecttest.com",
+		"www.msftconnecttest.com",
 		"msftconnecttest.com",
 		"ipv6.msftncsi.com",
+		"www.msftncsi.com",
 		"msftncsi.com":
 		return true
 	default:

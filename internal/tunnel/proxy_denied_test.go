@@ -65,7 +65,9 @@ func TestIsEarlyUpstreamReset(t *testing.T) {
 
 func TestIsNoiseProxyResetTarget(t *testing.T) {
 	assert.True(t, isNoiseProxyResetTarget("ipv6.msftconnecttest.com:80"))
+	assert.True(t, isNoiseProxyResetTarget("www.msftconnecttest.com:80"))
 	assert.True(t, isNoiseProxyResetTarget("ipv6.msftncsi.com:80"))
+	assert.True(t, isNoiseProxyResetTarget("www.msftncsi.com:80"))
 	assert.True(t, isNoiseProxyResetTarget("msftconnecttest.com:80"))
 	assert.False(t, isNoiseProxyResetTarget("ipv6.msftconnecttest.com:443"))
 	assert.False(t, isNoiseProxyResetTarget("api.github.com:443"))
