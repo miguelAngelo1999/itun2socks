@@ -74,3 +74,29 @@ func TestCustomRulesAndLegacyFallback(t *testing.T) {
 		assert.Equal(t, ErrNotFound, err)
 	}
 }
+
+func TestNormalizeDomainPayloadAndApexMatching(t *testing.T) {
+	assert.Equal(t, "congregatio.info", NormalizeDomainPayload(constants.RuleDomain, "https://congregatio.info/"))
+	assert.Equal(t, "congregatio.info", NormalizeDomainPayload(constants.RuleDomain, "http://Congregatio.Info:8443/login?a=1"))
+	assert.Equal(t, "congregatio.info", NormalizeDomainPayload(constants.RuleDomain, "congregatio.info/path"))
+	assert.Equal(t, "congregatio.info", NormalizeDomainPayload(constants.RuleDomainSuffix, "*.congregatio.info"))
+	assert.Equal(t, "congregatio.info", NormalizeDomainPayload(constants.RuleDomainSuffix, ".congregatio.info."))
+
+	// Pasted URL in a DOMAIN rule still matches apex cleanly.
+	rDomain, err := NewDomainRule(constants.RuleDomain, "https://congregatio.info/", constants.PolicyDirect)
+	assert.NoError(t, err)
+	assert.Equal(t, "congregatio.info", rDomain.Value())
+	assert.True(t, rDomain.Match("congregatio.info"))
+	assert.True(t, rDomain.Match("Congregatio.Info."))
+	assert.False(t, rDomain.Match("suporte.congregatio.info"))
+
+	// DOMAIN-SUFFIX matches BOTH apex and subdomains consistently.
+	rSuffix, err := NewDomainRule(constants.RuleDomainSuffix, "*.congregatio.info", constants.PolicyDirect)
+	assert.NoError(t, err)
+	assert.Equal(t, "congregatio.info", rSuffix.Value())
+	assert.True(t, rSuffix.Match("congregatio.info"))
+	assert.True(t, rSuffix.Match("Congregatio.Info."))
+	assert.True(t, rSuffix.Match("suporte.congregatio.info"))
+	assert.True(t, rSuffix.Match("a.b.congregatio.info"))
+	assert.False(t, rSuffix.Match("notcongregatio.info"))
+}

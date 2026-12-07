@@ -58,6 +58,47 @@ func RejectMitmQuicMatcher(metadata *C.Metadata, prevRule rule_engine.Rule) (rul
 	return nil, fmt.Errorf("not mitm quic")
 }
 
+// DirectLoopbackMatcher ensures loopback destinations (127.0.0.0/8, ::1,
+// localhost, *.localhost) are always routed DIRECT rather than forwarded to an
+// upstream corporate proxy. This protects local banking security modules
+// (e.g. Warsaw/Topaz) and local dev servers even if a browser/webview ignores
+// OS proxy bypass lists.
+func DirectLoopbackMatcher(metadata *C.Metadata, _ rule_engine.Rule) (rule_engine.Rule, error) {
+	if metadata == nil {
+		return nil, fmt.Errorf("nil metadata")
+	}
+	if metadata.DstIP != nil && metadata.DstIP.IsLoopback() {
+		return rule_engine.BuiltInDirectRule, nil
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(metadata.Host), "."))
+	if host == "localhost" || host == "127.0.0.1" || host == "::1" || strings.HasSuffix(host, ".localhost") {
+		return rule_engine.BuiltInDirectRule, nil
+	}
+	return nil, fmt.Errorf("not loopback")
+}
+
+// RejectUnsupportedUdpQuicMatcher rejects UDP/443 (QUIC/HTTP3) whenever the
+// matched proxy policy points to a proxy that does not support UDP (such as an
+// HTTP CONNECT proxy). Without this, UDP/443 falls through to direct physical
+// NIC sends that corporate firewalls silently blackhole, causing banking
+// portals and Google Drive for Desktop to stall instead of falling back
+// immediately to TCP/443 HTTP/2.
+func RejectUnsupportedUdpQuicMatcher(metadata *C.Metadata, prevRule rule_engine.Rule) (rule_engine.Rule, error) {
+	if metadata == nil || prevRule == nil || metadata.NetWork != C.UDP || metadata.DstPort != 443 {
+		return nil, fmt.Errorf("not quic")
+	}
+	policy := prevRule.GetPolicy()
+	if policy == constants.PolicyDirect || policy == constants.PolicyReject {
+		return nil, fmt.Errorf("not proxied quic")
+	}
+	p, err := GetProxy(policy)
+	if err != nil || p == nil || p.SupportUDP() {
+		return nil, fmt.Errorf("proxy supports udp")
+	}
+	log.Debugln("reject quic UDP/443 for %v (proxy %s does not support UDP — forcing TCP/HTTP2 fallback)", metadata.RemoteAddress(), policy)
+	return rule_engine.BuiltInRejectRule, nil
+}
+
 func setProxyLocked(remoteProxy C.Proxy) {
 	named := make(map[constants.Policy]C.Proxy, len(namedProxies))
 	for k, v := range namedProxies {

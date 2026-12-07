@@ -2,6 +2,8 @@ package rule_engine
 
 import (
 	"fmt"
+	"net"
+	"net/url"
 	"regexp"
 	"strings"
 
@@ -34,8 +36,40 @@ func (d Domain) Valid() bool {
 	return len(d.Payload) != 0
 }
 
+// NormalizeDomainPayload cleans common user-pasted URL forms for DOMAIN and
+// DOMAIN-SUFFIX rules (e.g. "https://congregatio.info/login" -> "congregatio.info",
+// "*.congregatio.info" -> "congregatio.info").
+func NormalizeDomainPayload(ruleType constants.RuleType, raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if ruleType != constants.RuleDomain && ruleType != constants.RuleDomainSuffix {
+		return s
+	}
+	if strings.Contains(s, "://") {
+		if u, err := url.Parse(s); err == nil && u.Hostname() != "" {
+			s = u.Hostname()
+		}
+	} else {
+		if idx := strings.IndexAny(s, "/?#"); idx >= 0 {
+			s = s[:idx]
+		}
+		if host, _, err := net.SplitHostPort(s); err == nil && host != "" {
+			s = host
+		}
+	}
+	s = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s), "."))
+	if ruleType == constants.RuleDomainSuffix {
+		s = strings.TrimPrefix(s, "*.")
+		s = strings.TrimPrefix(s, ".")
+	}
+	return s
+}
+
 func NewDomainRule(ruleType constants.RuleType, payload string, policy constants.Policy) (*Domain, error) {
-	rule := &Domain{ruleType, payload, policy}
+	normalized := NormalizeDomainPayload(ruleType, payload)
+	rule := &Domain{ruleType, normalized, policy}
 
 	if !rule.Valid() {
 		return nil, fmt.Errorf("invalid domain rule")
@@ -47,7 +81,7 @@ func NewDomainRule(ruleType constants.RuleType, payload string, policy constants
 func isContainsDomain(rType constants.RuleType, value string, s string) bool {
 	switch rType {
 	case constants.RuleDomainKeyword:
-		return strings.Contains(s, strings.ToLower(value))
+		return strings.Contains(strings.ToLower(s), strings.ToLower(value))
 	case constants.RuleDomainRegex:
 		pattern, err := regexp.Compile(value)
 		if err != nil {
@@ -55,12 +89,16 @@ func isContainsDomain(rType constants.RuleType, value string, s string) bool {
 		}
 		return pattern.MatchString(s)
 	case constants.RuleDomainSuffix:
-		if !strings.HasSuffix(s, strings.ToLower(value)) {
+		host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s), "."))
+		suffix := strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(value), "."), "."))
+		if suffix == "" || !strings.HasSuffix(host, suffix) {
 			return false
 		}
-		return len(s) == len(value) || s[len(s)-len(value)-1] == '.'
+		return len(host) == len(suffix) || host[len(host)-len(suffix)-1] == '.'
 	case constants.RuleDomain:
-		return strings.EqualFold(value, s)
+		host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s), "."))
+		target := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(value), "."))
+		return host != "" && host == target
 	}
 	return false
 }

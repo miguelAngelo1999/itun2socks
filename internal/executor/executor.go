@@ -218,7 +218,9 @@ func newTun(isLocalServerEnabled bool) (*TunClient, error) {
 	newLocalServer := localserver.NewListener(config.LocalServer.Addr, config.LocalServer.Port)
 	var matchers = []conn.Matcher{
 		config.Rule.ConnMatcher,
+		conn.DirectLoopbackMatcher,
 		conn.RejectMitmQuicMatcher,
+		conn.RejectUnsupportedUdpQuicMatcher,
 	}
 	if config.BlockQuic {
 		matchers = append(matchers, conn.RejectQuicMather)
@@ -263,6 +265,7 @@ func newSysProxy() (*SystemProxyClient, error) {
 	tunnel.UpdateShouldFindProcess(false)
 	conn.UpdateConnMatcher([]conn.Matcher{
 		config.Rule.ConnMatcher,
+		conn.DirectLoopbackMatcher,
 		conn.RejectMitmQuicMatcher,
 	})
 	updateNamedProxies()
