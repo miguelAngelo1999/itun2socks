@@ -112,10 +112,14 @@ func handleTCPConn(ct conn.TcpConnContext) {
 	upBytes := tracker.UploadTotal.Load()
 	downBytes := tracker.DownloadTotal.Load()
 	if isEarlyUpstreamReset(policy, upBytes, downBytes, time.Since(dialStart), relayErr) {
+		logFn := log.Warnln
+		if isNoiseProxyResetTarget(target) {
+			logFn = log.Debugln
+		}
 		if relayErr != nil {
-			log.Warnln(log.FormatLog(log.TcpPrefix, "[PROXY_RESET] %s%s via %s — upstream closed/reset right after handshake (possible SNI/TLS block, ↑%dB ↓%dB): %v"), target, procTag, policyLabel, upBytes, downBytes, relayErr)
+			logFn(log.FormatLog(log.TcpPrefix, "[PROXY_RESET] %s%s via %s — upstream closed/reset right after handshake (possible SNI/TLS block, ↑%dB ↓%dB): %v"), target, procTag, policyLabel, upBytes, downBytes, relayErr)
 		} else {
-			log.Warnln(log.FormatLog(log.TcpPrefix, "[PROXY_RESET] %s%s via %s — upstream closed right after handshake with no reply (possible SNI/TLS block, ↑%dB ↓%dB)"), target, procTag, policyLabel, upBytes, downBytes)
+			logFn(log.FormatLog(log.TcpPrefix, "[PROXY_RESET] %s%s via %s — upstream closed right after handshake with no reply (possible SNI/TLS block, ↑%dB ↓%dB)"), target, procTag, policyLabel, upBytes, downBytes)
 		}
 	} else if relayErr != nil {
 		conn.PrintPacketError(relayErr, fmt.Sprintf(log.FormatLog(log.TcpPrefix, "relay ended: %v, remote address: %v"), relayErr, target))

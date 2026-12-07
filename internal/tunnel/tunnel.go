@@ -3,6 +3,7 @@ package tunnel
 import (
 	"context"
 	"errors"
+	"net"
 	"runtime"
 	"strings"
 	"time"
@@ -100,6 +101,25 @@ func isEarlyUpstreamReset(policy constants.Policy, uploadBytes, downloadBytes in
 		}
 	}
 	return true
+}
+
+func isNoiseProxyResetTarget(target string) bool {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(target))
+	if err != nil {
+		return false
+	}
+	if port != "80" {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSuffix(host, ".")) {
+	case "ipv6.msftconnecttest.com",
+		"msftconnecttest.com",
+		"ipv6.msftncsi.com",
+		"msftncsi.com":
+		return true
+	default:
+		return false
+	}
 }
 
 func process() {
