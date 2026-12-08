@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net"
@@ -86,6 +87,11 @@ func (s *luxWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, chan
 
 	changes <- svc.Status{State: svc.Running, Accepts: accepted}
 
+	// If AutoLogon / fast logon completed while LuxCoreService was still in
+	// StartPending, WTS_SESSION_LOGON was already missed. Check once right now
+	// (tryPreStartOnLogon verifies the user's HKEY_USERS\<SID> hive is mounted).
+	go tryPreStartOnLogon(sup, bootPath, port)
+
 	for c := range r {
 		switch c.Cmd {
 		case svc.Interrogate:
@@ -158,6 +164,7 @@ func tryPreStartOnLogon(sup *coreServiceSupervisor, bootPath string, controlPort
 	if err != nil {
 		return
 	}
+	cfgBytes = bytes.TrimPrefix(cfgBytes, []byte{0xEF, 0xBB, 0xBF})
 	var cfg struct {
 		Setting struct {
 			AutoLaunch  bool `json:"autoLaunch"`
