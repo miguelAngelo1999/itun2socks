@@ -282,7 +282,16 @@ func setEnvProxyPlatform(addr string) {
 	_ = k.SetStringValue("NO_PROXY", "localhost,127.0.0.1,::1,10.255.0.1")
 	_ = k.SetStringValue("no_proxy", "localhost,127.0.0.1,::1,10.255.0.1")
 
-	if bundlePath := exportProxyCACertsWithExtra(nil); bundlePath != "" {
+	existingBundle := CABundlePath()
+	if exists, count := countPEMCertsInFile(existingBundle); exists && count > 0 {
+		for _, key := range AllCAEnvVars {
+			if err := k.SetStringValue(key, existingBundle); err != nil {
+				log.Debugln("[sysproxy] set %s: %v", key, err)
+			}
+		}
+		log.Infoln("[sysproxy] CA bundle env vars (%s) → %s", strings.Join(AllCAEnvVars, ", "), existingBundle)
+		go ExportCACertsAndSetEnv()
+	} else if bundlePath := exportProxyCACertsWithExtra(nil); bundlePath != "" {
 		for _, key := range AllCAEnvVars {
 			if err := k.SetStringValue(key, bundlePath); err != nil {
 				log.Debugln("[sysproxy] set %s: %v", key, err)

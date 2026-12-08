@@ -419,6 +419,28 @@ func runLaunchctlForConsoleUser(args ...string) ([]byte, error) {
 	return exec.Command("/bin/launchctl", args...).Output()
 }
 
+// runLaunchctlSetEnvBatch sets multiple key/value pairs in a single launchctl
+// invocation (resolving consoleUserUID once instead of per variable).
+func runLaunchctlSetEnvBatch(kvPairs ...string) error {
+	if len(kvPairs) == 0 {
+		return nil
+	}
+	args := append([]string{"setenv"}, kvPairs...)
+	_, err := runLaunchctlForConsoleUser(args...)
+	return err
+}
+
+// runLaunchctlUnsetEnvBatch unsets multiple env vars in a single launchctl
+// invocation (resolving consoleUserUID once instead of per variable).
+func runLaunchctlUnsetEnvBatch(keys ...string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	args := append([]string{"unsetenv"}, keys...)
+	_, err := runLaunchctlForConsoleUser(args...)
+	return err
+}
+
 // consoleUserLoginKeychains returns the login keychain files of the logged-in
 // GUI user (not root). Uses SUDO_USER when lux_core was started through sudo,
 // otherwise the owner of /dev/console. Missing files are skipped.
@@ -879,19 +901,35 @@ func exportProxyCACertsWithExtra(extraCerts []*x509.Certificate) string {
 }
 
 // setEnvProxyPlatform sets HTTP(S)_PROXY/ALL_PROXY, NO_PROXY, and CA bundle env
-// vars in the console user's GUI launchd session.
+// vars in the console user's GUI launchd session in a single batched launchctl call.
 func setEnvProxyPlatform(addr string) {
 	url := "http://" + addr
 	const noProxy = "localhost,127.0.0.1,::1,10.255.0.1,*.local"
+	kv := make([]string, 0, (len(envProxyVars)+2+len(AllCAEnvVars))*2)
 	for _, key := range envProxyVars {
-		if _, err := runLaunchctlForConsoleUser("setenv", key, url); err != nil {
-			log.Debugln("[sysproxy] launchctl setenv %s: %v", key, err)
+		kv = append(kv, key, url)
+	}
+	kv = append(kv, "NO_PROXY", noProxy, "no_proxy", noProxy)
+
+	bundlePath := CABundlePath()
+	bundleReady, count := countPEMCertsInFile(bundlePath)
+	if bundleReady && count > 0 {
+		for _, key := range AllCAEnvVars {
+			kv = append(kv, key, bundlePath)
 		}
 	}
-	for _, key := range []string{"NO_PROXY", "no_proxy"} {
-		_, _ = runLaunchctlForConsoleUser("setenv", key, noProxy)
+
+	if err := runLaunchctlSetEnvBatch(kv...); err != nil {
+		log.Debugln("[sysproxy] launchctl setenv batch: %v", err)
 	}
-	_ = setNodeExtraCAWithExtraPlatform(nil)
+
+	if bundleReady && count > 0 {
+		// Refresh Keychain CAs asynchronously off the /manager/start hot path so
+		// SecTrust / trustd contention never stalls startup.
+		go ExportCACertsAndSetEnv()
+	} else {
+		_ = setNodeExtraCAWithExtraPlatform(nil)
+	}
 	log.Infoln("[sysproxy] set env proxy to %s", url)
 }
 
@@ -900,10 +938,12 @@ func setNodeExtraCAWithExtraPlatform(extraCerts []*x509.Certificate) string {
 	if bundlePath == "" {
 		return ""
 	}
+	kv := make([]string, 0, len(AllCAEnvVars)*2)
 	for _, key := range AllCAEnvVars {
-		if _, err := runLaunchctlForConsoleUser("setenv", key, bundlePath); err != nil {
-			log.Debugln("[sysproxy] launchctl setenv %s: %v", key, err)
-		}
+		kv = append(kv, key, bundlePath)
+	}
+	if err := runLaunchctlSetEnvBatch(kv...); err != nil {
+		log.Debugln("[sysproxy] launchctl setenv CA batch: %v", err)
 	}
 	log.Infoln("[sysproxy] CA bundle env vars (%s) → %s", strings.Join(AllCAEnvVars, ", "), bundlePath)
 	return bundlePath
@@ -915,10 +955,12 @@ func ensureCAEnvVarsPlatform() bool {
 	if !exists || count == 0 {
 		return false
 	}
+	kv := make([]string, 0, len(AllCAEnvVars)*2)
 	for _, key := range AllCAEnvVars {
-		if _, err := runLaunchctlForConsoleUser("setenv", key, bundlePath); err != nil {
-			log.Debugln("[sysproxy] launchctl setenv %s: %v", key, err)
-		}
+		kv = append(kv, key, bundlePath)
+	}
+	if err := runLaunchctlSetEnvBatch(kv...); err != nil {
+		log.Debugln("[sysproxy] launchctl setenv CA batch: %v", err)
 	}
 	return true
 }
@@ -953,9 +995,7 @@ func checkCAEnvStatusPlatform() CAEnvStatus {
 
 // clearNodeExtraCAPlatform removes all CA bundle env vars from the GUI session.
 func clearNodeExtraCAPlatform() {
-	for _, key := range AllCAEnvVars {
-		_, _ = runLaunchctlForConsoleUser("unsetenv", key)
-	}
+	_ = runLaunchctlUnsetEnvBatch(AllCAEnvVars...)
 }
 
 // clearEnvProxyPlatform removes proxy routing env vars from the GUI session.
@@ -970,9 +1010,7 @@ func clearEnvProxyPlatform() {
 	if exists, count := countPEMCertsInFile(CABundlePath()); !exists || count == 0 {
 		keys = append(keys, AllCAEnvVars...)
 	}
-	for _, key := range keys {
-		_, _ = runLaunchctlForConsoleUser("unsetenv", key)
-	}
+	_ = runLaunchctlUnsetEnvBatch(keys...)
 	log.Infoln("[sysproxy] cleared env proxy vars")
 }
 

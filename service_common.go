@@ -26,6 +26,7 @@ import (
 const (
 	defaultServiceControlPort = 41957
 	serviceMetadataFileName   = "service.json"
+	serviceBootFileName       = "boot.json"
 )
 
 var (
@@ -45,10 +46,11 @@ type serviceMetadata struct {
 }
 
 type startCoreRequest struct {
-	HomeDir string `json:"homeDir"`
-	Port    int    `json:"port"`
-	Secret  string `json:"secret"`
-	UserSID string `json:"userSid"`
+	HomeDir   string `json:"homeDir"`
+	Port      int    `json:"port"`
+	Secret    string `json:"secret"`
+	UserSID   string `json:"userSid"`
+	AutoStart bool   `json:"autoStart,omitempty"`
 }
 
 type serviceHealthResponse struct {
@@ -58,6 +60,8 @@ type serviceHealthResponse struct {
 	Running    bool   `json:"running"`
 	CorePort   int    `json:"corePort"`
 	CorePID    int    `json:"corePid"`
+	HomeDir    string `json:"homeDir,omitempty"`
+	UserSID    string `json:"userSid,omitempty"`
 }
 
 // validateStartCoreRequest enforces strict allow-lists on every parameter that
@@ -138,10 +142,12 @@ func generateRandomTokenHex(numBytes int) (string, error) {
 }
 
 type managedWorker struct {
-	cmd    *exec.Cmd
-	port   int
-	secret string
-	done   chan struct{}
+	cmd     *exec.Cmd
+	port    int
+	secret  string
+	homeDir string
+	userSID string
+	done    chan struct{}
 }
 
 // coreServiceSupervisor supervises a single elevated lux_core worker process
@@ -152,6 +158,7 @@ type coreServiceSupervisor struct {
 	controlToken     string
 	controlPort      int
 	configureCmd     func(*exec.Cmd)
+	onWorkerStarted  func(req startCoreRequest)
 
 	mu     sync.Mutex
 	worker *managedWorker
@@ -184,7 +191,7 @@ func (s *coreServiceSupervisor) isAuthorized(r *http.Request) bool {
 func (s *coreServiceSupervisor) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", s.handleHealth)
-	mux.HandleFunc("/status", s.requireAuth(s.handleHealth))
+	mux.HandleFunc("/status", s.requireAuth(s.handleStatus))
 	mux.HandleFunc("/start-core", s.requireAuth(s.handleStartCore))
 	mux.HandleFunc("/stop-core", s.requireAuth(s.handleStopCore))
 	return mux
@@ -206,7 +213,7 @@ func (s *coreServiceSupervisor) handleHealth(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	s.mu.Lock()
-	running, port, pid := s.workerStatusLocked()
+	running, port, pid, _, _ := s.workerStatusLocked()
 	s.mu.Unlock()
 	writeServiceJSON(w, http.StatusOK, serviceHealthResponse{
 		OK:         true,
@@ -215,6 +222,26 @@ func (s *coreServiceSupervisor) handleHealth(w http.ResponseWriter, r *http.Requ
 		Running:    running,
 		CorePort:   port,
 		CorePID:    pid,
+	})
+}
+
+func (s *coreServiceSupervisor) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	s.mu.Lock()
+	running, port, pid, homeDir, userSID := s.workerStatusLocked()
+	s.mu.Unlock()
+	writeServiceJSON(w, http.StatusOK, serviceHealthResponse{
+		OK:         true,
+		CoreSHA256: s.workerSHA256,
+		Version:    constants.Version,
+		Running:    running,
+		CorePort:   port,
+		CorePID:    pid,
+		HomeDir:    homeDir,
+		UserSID:    userSID,
 	})
 }
 
@@ -233,15 +260,20 @@ func (s *coreServiceSupervisor) handleStartCore(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	pid, err := s.startWorker(req)
+	pid, actualPort, err := s.startWorker(req)
 	if err != nil {
 		writeServiceJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
+	if s.onWorkerStarted != nil {
+		persisted := req
+		persisted.Port = actualPort
+		s.onWorkerStarted(persisted)
+	}
 	writeServiceJSON(w, http.StatusOK, map[string]any{
 		"ok":   true,
 		"pid":  pid,
-		"port": req.Port,
+		"port": actualPort,
 	})
 }
 
@@ -254,36 +286,52 @@ func (s *coreServiceSupervisor) handleStopCore(w http.ResponseWriter, r *http.Re
 	writeServiceJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *coreServiceSupervisor) workerStatusLocked() (running bool, port int, pid int) {
+func (s *coreServiceSupervisor) workerStatusLocked() (running bool, port int, pid int, homeDir string, userSID string) {
 	if s.worker == nil {
-		return false, 0, 0
+		return false, 0, 0, "", ""
 	}
 	select {
 	case <-s.worker.done:
 		s.worker = nil
-		return false, 0, 0
+		return false, 0, 0, "", ""
 	default:
 		if s.worker.cmd != nil && s.worker.cmd.Process != nil {
 			pid = s.worker.cmd.Process.Pid
 		}
-		return true, s.worker.port, pid
+		return true, s.worker.port, pid, s.worker.homeDir, s.worker.userSID
 	}
 }
 
-func (s *coreServiceSupervisor) startWorker(req startCoreRequest) (int, error) {
+func (s *coreServiceSupervisor) startWorker(req startCoreRequest) (int, int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	cleanHome := filepath.Clean(req.HomeDir)
+
+	// Idempotent adoption: if a healthy worker with matching (homeDir, secret,
+	// userSid) is already running (e.g. pre-started on WTS_SESSION_LOGON),
+	// reuse it without tearing down the active tunnel.
+	if running, existingPort, existingPID, existingHome, existingSID := s.workerStatusLocked(); running {
+		if strings.EqualFold(existingHome, cleanHome) &&
+			subtle.ConstantTimeCompare([]byte(s.worker.secret), []byte(req.Secret)) == 1 &&
+			existingSID == req.UserSID {
+			return existingPID, existingPort, nil
+		}
+	}
 
 	// Stop any previous worker cleanly before spawning the new one.
 	s.stopWorkerLocked()
 
 	args := []string{
-		fmt.Sprintf("-home_dir=%s", filepath.Clean(req.HomeDir)),
+		fmt.Sprintf("-home_dir=%s", cleanHome),
 		fmt.Sprintf("-port=%d", req.Port),
 		fmt.Sprintf("-secret=%s", req.Secret),
 	}
 	if req.UserSID != "" {
 		args = append(args, fmt.Sprintf("-user_sid=%s", req.UserSID))
+	}
+	if req.AutoStart {
+		args = append(args, "-auto_start")
 	}
 
 	cmd := exec.Command(s.workerBinaryPath, args...)
@@ -292,14 +340,16 @@ func (s *coreServiceSupervisor) startWorker(req startCoreRequest) (int, error) {
 		s.configureCmd(cmd)
 	}
 	if err := cmd.Start(); err != nil {
-		return 0, fmt.Errorf("start worker: %w", err)
+		return 0, 0, fmt.Errorf("start worker: %w", err)
 	}
 
 	w := &managedWorker{
-		cmd:    cmd,
-		port:   req.Port,
-		secret: req.Secret,
-		done:   make(chan struct{}),
+		cmd:     cmd,
+		port:    req.Port,
+		secret:  req.Secret,
+		homeDir: cleanHome,
+		userSID: req.UserSID,
+		done:    make(chan struct{}),
 	}
 	s.worker = w
 
@@ -308,7 +358,7 @@ func (s *coreServiceSupervisor) startWorker(req startCoreRequest) (int, error) {
 		close(mw.done)
 	}(w)
 
-	return cmd.Process.Pid, nil
+	return cmd.Process.Pid, req.Port, nil
 }
 
 func (s *coreServiceSupervisor) stopWorker() {

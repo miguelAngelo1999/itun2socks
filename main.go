@@ -11,6 +11,7 @@ import (
 	"syscall"
 
 	"github.com/igoogolx/itun2socks/api"
+	"github.com/igoogolx/itun2socks/api/routes"
 	"github.com/igoogolx/itun2socks/internal/configuration"
 	"github.com/igoogolx/itun2socks/internal/constants"
 	"github.com/igoogolx/itun2socks/internal/manager"
@@ -25,6 +26,7 @@ var (
 	secret      string
 	serviceMode bool
 	userSID     string
+	autoStart   bool
 )
 
 var packageName = "itun2socks"
@@ -41,6 +43,7 @@ func main() {
 	flag.StringVar(&secret, "secret", "", "set secret")
 	flag.BoolVar(&serviceMode, "service", false, "run as Windows service supervisor (LuxCoreService)")
 	flag.StringVar(&userSID, "user_sid", "", "target Windows user SID for per-user proxy registry updates")
+	flag.BoolVar(&autoStart, "auto_start", false, "start tunnel immediately on boot if setting.autoConnect is true")
 	flag.Parse()
 
 	if version {
@@ -75,6 +78,9 @@ func main() {
 	configuration.SetConfigFilePath(constants.Path.ConfigFilePath())
 	configuration.Init()
 	api.Start(port, secret)
+	if autoStart {
+		go routes.AutoStartOnBoot()
+	}
 	// On Windows, apply UWP loopback exemptions once in the background as soon
 	// as elevated lux_core starts so Store/iCloud apps work in System mode too.
 	go sysproxy.EnsureUWPLoopbackExemptions()

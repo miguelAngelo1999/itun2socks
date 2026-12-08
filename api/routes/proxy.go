@@ -703,7 +703,12 @@ func updateProxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Auto stop/start if the manager is running (allows save while active)
+	// Auto stop/start if the manager is running (allows save while active).
+	// Serialize under switchCtrl.transitionMu so concurrent watchdog / net-switch
+	// transitions cannot interleave during the brief Close->Start window.
+	switchCtrl.transitionMu.Lock()
+	defer switchCtrl.transitionMu.Unlock()
+
 	wasRunning := manager.GetIsStarted()
 	if wasRunning {
 		_ = manager.Close()

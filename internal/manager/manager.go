@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/igoogolx/itun2socks/internal/blackbox"
@@ -16,13 +17,18 @@ import (
 )
 
 var (
-	client executor.Client
-	mux    sync.Mutex
+	client        executor.Client
+	mux           sync.Mutex
+	transitioning atomic.Bool
 )
 
 func Start() error {
 	mux.Lock()
-	defer mux.Unlock()
+	transitioning.Store(true)
+	defer func() {
+		transitioning.Store(false)
+		mux.Unlock()
+	}()
 	var err, startErr, closeErr error
 	defer func() {
 		if err != nil || startErr != nil || closeErr != nil {
@@ -31,7 +37,9 @@ func Start() error {
 	}()
 	if GetIsStarted() {
 		log.Infoln("%s", log.FormatLog(log.ExecutorPrefix, "client is already started"))
-		sysproxy.ExportCACertsAndSetEnv()
+		if !sysproxy.EnsureCAEnvVars() {
+			go sysproxy.ExportCACertsAndSetEnv()
+		}
 		return nil
 	}
 	client, err = executor.New()
@@ -59,7 +67,11 @@ func Start() error {
 	// already ran sysproxy.Set() inside client.Start(), so avoid repeating the
 	// full 240+ cert keychain scan and Verify() loop twice on startup.
 	if _, isTun := client.(*executor.TunClient); isTun {
-		sysproxy.ExportCACertsAndSetEnv()
+		if sysproxy.EnsureCAEnvVars() {
+			go sysproxy.ExportCACertsAndSetEnv()
+		} else {
+			sysproxy.ExportCACertsAndSetEnv()
+		}
 	}
 	// Start a health check loop that probes the active proxy (or PAC upstream)
 	// every 30 seconds instead of blindly dialing 8.8.8.8:53 on corporate LANs.
@@ -121,7 +133,11 @@ func intVal(v any) int {
 
 func Close() error {
 	mux.Lock()
-	defer mux.Unlock()
+	transitioning.Store(true)
+	defer func() {
+		transitioning.Store(false)
+		mux.Unlock()
+	}()
 	blackbox.StopHealthCheck()
 	if client != nil {
 		err := client.Close()
@@ -138,6 +154,10 @@ func Close() error {
 
 func GetIsStarted() bool {
 	return client != nil
+}
+
+func IsTransitioning() bool {
+	return transitioning.Load()
 }
 
 func RuntimeDetail(hubAddress string) (any, error) {

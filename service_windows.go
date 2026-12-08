@@ -4,11 +4,15 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"syscall"
 
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 	"golang.org/x/sys/windows/svc"
 
 	"github.com/igoogolx/itun2socks/internal/constants"
@@ -25,7 +29,7 @@ type luxWindowsService struct {
 }
 
 func (s *luxWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
-	const accepted = svc.AcceptStop | svc.AcceptShutdown
+	const accepted = svc.AcceptStop | svc.AcceptShutdown | svc.AcceptSessionChange
 	changes <- svc.Status{State: svc.StartPending}
 
 	exePath, err := os.Executable()
@@ -61,6 +65,10 @@ func (s *luxWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, chan
 		_ = ln.Close()
 		return false, 4
 	}
+	bootPath := filepath.Join(luxServiceMetaDir, serviceBootFileName)
+	sup.onWorkerStarted = func(req startCoreRequest) {
+		_ = writeBootConfigAtomic(bootPath, req)
+	}
 	s.sup = sup
 
 	metaPath := filepath.Join(luxServiceMetaDir, serviceMetadataFileName)
@@ -82,6 +90,13 @@ func (s *luxWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, chan
 		switch c.Cmd {
 		case svc.Interrogate:
 			changes <- c.CurrentStatus
+		case svc.SessionChange:
+			switch c.EventType {
+			case windows.WTS_SESSION_LOGON:
+				go tryPreStartOnLogon(sup, bootPath, port)
+			case windows.WTS_SESSION_LOGOFF:
+				go sup.stopWorker()
+			}
 		case svc.Stop, svc.Shutdown:
 			changes <- svc.Status{State: svc.StopPending}
 			cancel()
@@ -91,6 +106,97 @@ func (s *luxWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, chan
 		}
 	}
 	return false, 0
+}
+
+func writeBootConfigAtomic(path string, req startCoreRequest) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	payload := startCoreRequest{
+		HomeDir: filepath.Clean(req.HomeDir),
+		Port:    req.Port,
+		Secret:  req.Secret,
+		UserSID: req.UserSID,
+	}
+	data, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func tryPreStartOnLogon(sup *coreServiceSupervisor, bootPath string, controlPort int) {
+	raw, err := os.ReadFile(bootPath)
+	if err != nil {
+		return
+	}
+	var req startCoreRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return
+	}
+	if err := validateStartCoreRequest(req, controlPort); err != nil {
+		return
+	}
+	// Require a mounted user hive so WinINET/HKCU proxy writes never fall back
+	// to HKEY_USERS\.DEFAULT.
+	if req.UserSID == "" {
+		return
+	}
+	if k, err := registry.OpenKey(registry.USERS, req.UserSID, registry.QUERY_VALUE); err != nil {
+		return
+	} else {
+		_ = k.Close()
+	}
+
+	// Only pre-start if the user has both autoLaunch and autoConnect enabled.
+	cfgPath := filepath.Join(req.HomeDir, "config.json")
+	cfgBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return
+	}
+	var cfg struct {
+		Setting struct {
+			AutoLaunch  bool `json:"autoLaunch"`
+			AutoConnect bool `json:"autoConnect"`
+		} `json:"setting"`
+	}
+	if err := json.Unmarshal(cfgBytes, &cfg); err != nil {
+		return
+	}
+	if !cfg.Setting.AutoLaunch || !cfg.Setting.AutoConnect {
+		return
+	}
+
+	// Ensure req.Port is currently free (or pick a free port if occupied).
+	if !isLoopbackPortFree(req.Port) {
+		if p, err := findFreeLoopbackPort(); err == nil && p != controlPort {
+			req.Port = p
+		}
+	}
+	req.AutoStart = true
+	_, _, _ = sup.startWorker(req)
+}
+
+func isLoopbackPortFree(port int) bool {
+	ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+	if err != nil {
+		return false
+	}
+	_ = ln.Close()
+	return true
+}
+
+func findFreeLoopbackPort() (int, error) {
+	ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		return 0, err
+	}
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port, nil
 }
 
 func runWindowsService() error {

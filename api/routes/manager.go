@@ -3,6 +3,7 @@ package routes
 import (
 	"net/http"
 	"os"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/render"
@@ -67,13 +68,65 @@ func stop(w http.ResponseWriter, r *http.Request) {
 }
 
 type Status struct {
-	IsStarted bool `json:"isStarted"`
+	IsStarted       bool `json:"isStarted"`
+	IsTransitioning bool `json:"isTransitioning"`
 }
 
 func getStatus(w http.ResponseWriter, r *http.Request) {
 	isStarted := manager.GetIsStarted()
-	status := &Status{isStarted}
+	status := &Status{
+		IsStarted:       isStarted,
+		IsTransitioning: manager.IsTransitioning(),
+	}
 	render.JSON(w, r, status)
+}
+
+// AutoStartOnBoot starts the tunnel in-process immediately on lux_core startup
+// when -auto_start is passed and setting.autoConnect is enabled, eliminating
+// Dart<->Go round-trips and 2s startup delays on login/boot.
+func AutoStartOnBoot() {
+	rawConfig, err := configuration.Read()
+	if err != nil {
+		log.Warnln("[auto-start] failed to read config: %v", err)
+		return
+	}
+	if !rawConfig.Setting.AutoConnect {
+		return
+	}
+	compat := oscompat.Current()
+	if rawConfig.Setting.Mode != "system" && !IsElevated && !(compat.IsLegacy && compat.GOOS == "windows") {
+		log.Infoln("[auto-start] skipping in-process auto-start: mode=%s requires elevation", rawConfig.Setting.Mode)
+		return
+	}
+
+	const maxAttempts = 6
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if manager.GetIsStarted() {
+			return
+		}
+		switchCtrl.mu.Lock()
+		epochBefore := switchCtrl.epoch
+		switchCtrl.mu.Unlock()
+
+		if err := switchCtrl.ManualStart(); err == nil {
+			log.Infoln("[auto-start] tunnel started on boot (attempt %d/%d)", attempt, maxAttempts)
+			return
+		} else {
+			log.Warnln("[auto-start] attempt %d/%d failed: %v", attempt, maxAttempts, err)
+		}
+
+		if attempt < maxAttempts {
+			time.Sleep(500 * time.Millisecond)
+			// Abort retries if a manual stop/start intervened while waiting.
+			switchCtrl.mu.Lock()
+			changed := switchCtrl.epoch != epochBefore+1
+			switchCtrl.mu.Unlock()
+			if changed {
+				log.Infoln("[auto-start] aborted retries after external start/stop transition")
+				return
+			}
+		}
+	}
 }
 
 func exit(_ http.ResponseWriter, _ *http.Request) {
