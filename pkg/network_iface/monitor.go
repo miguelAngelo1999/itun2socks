@@ -41,73 +41,47 @@ func StartMonitor() error {
 	if err != nil {
 		return err
 	}
-	if len(setting.DefaultInterface) != 0 {
-		update(setting.DefaultInterface)
-		// Create a NetworkUpdateMonitor and DefaultInterfaceMonitor even when
-		// DefaultInterface is explicitly configured — sing-tun requires a non-nil
-		// InterfaceMonitor for TUN/mixed mode (NativeTun.Start calls RegisterMyInterface).
-		networkUpdateMonitor, err = tun.NewNetworkUpdateMonitor(logrus.StandardLogger())
-		if err != nil {
-			return E.Cause(err, "create NetworkUpdateMonitor")
-		}
-		err = networkUpdateMonitor.Start()
-		if err != nil {
-			return E.Cause(err, "start NetworkUpdateMonitor")
-		}
-		defaultInterfaceMonitor, err = tun.NewDefaultInterfaceMonitor(
-			networkUpdateMonitor,
-			logrus.StandardLogger(),
-			tun.DefaultInterfaceMonitorOptions{
-				OverrideAndroidVPN: true,
-				InterfaceFinder:    control.NewDefaultInterfaceFinder(),
-			})
-		if err != nil {
-			return E.Cause(err, "create DefaultInterfaceMonitor")
-		}
-		monitorCallback = defaultInterfaceMonitor.RegisterCallback(func(defaultInterface *control.Interface, flags int) {
-			if defaultInterface != nil {
-				update(defaultInterface.Name)
-			}
-		})
-		err = defaultInterfaceMonitor.Start()
-		if err != nil {
-			return E.Cause(err, "start DefaultInterfaceMonitor")
-		}
-		return nil
+	pinned := setting.DefaultInterface
+	if len(pinned) != 0 {
+		update(pinned)
 	}
+
+	// Always create NetworkUpdateMonitor and DefaultInterfaceMonitor — sing-tun
+	// requires a non-nil InterfaceMonitor for TUN/mixed mode (NativeTun.Start
+	// calls RegisterMyInterface).
 	networkUpdateMonitor, err = tun.NewNetworkUpdateMonitor(logrus.StandardLogger())
 	if err != nil {
-		err = E.Cause(err, "create NetworkUpdateMonitor")
-		return err
+		return E.Cause(err, "create NetworkUpdateMonitor")
 	}
 	err = networkUpdateMonitor.Start()
 	if err != nil {
-		err = E.Cause(err, "start NetworkUpdateMonitor")
-		return err
+		return E.Cause(err, "start NetworkUpdateMonitor")
 	}
 
-	defaultInterfaceMonitor, err = tun.NewDefaultInterfaceMonitor(
+	defaultInterfaceMonitor, err = newPlatformDefaultInterfaceMonitor(
 		networkUpdateMonitor,
 		logrus.StandardLogger(),
-		tun.DefaultInterfaceMonitorOptions{
-			OverrideAndroidVPN: true,
-			InterfaceFinder:    control.NewDefaultInterfaceFinder(),
-		})
+		pinned,
+	)
 	if err != nil {
-		err = E.Cause(err, "create DefaultInterfaceMonitor")
-		return err
+		return E.Cause(err, "create DefaultInterfaceMonitor")
 	}
 	monitorCallback = defaultInterfaceMonitor.RegisterCallback(func(defaultInterface *control.Interface, flags int) {
-		//FIXME: flags?
+		// When the user/admin explicitly pinned setting.DefaultInterface, never
+		// let OS route churn overwrite it with another adapter (e.g. a virtual
+		// loopback NIC).
+		if len(pinned) != 0 {
+			return
+		}
 		if defaultInterface != nil {
 			update(defaultInterface.Name)
 		}
 	})
 	err = defaultInterfaceMonitor.Start()
 	if err != nil {
-		return err
+		return E.Cause(err, "start DefaultInterfaceMonitor")
 	}
-	if defaultInterfaceMonitor.DefaultInterface() != nil {
+	if len(pinned) == 0 && defaultInterfaceMonitor.DefaultInterface() != nil {
 		update(defaultInterfaceMonitor.DefaultInterface().Name)
 	}
 	return nil

@@ -17,6 +17,7 @@ type recordedWfpFilter struct {
 	layerKey      windows.GUID
 	sublayerKey   windows.GUID
 	flags         uint32
+	weight        fwpValue0
 	actionType    uint32
 	conditions    []fwpmFilterCondition0
 	displayName   string
@@ -102,6 +103,7 @@ func installMockWfp(t *testing.T) *mockWfpEnv {
 			layerKey:    filter.layerKey,
 			sublayerKey: filter.sublayerKey,
 			flags:       filter.flags,
+			weight:      filter.weight,
 			actionType:  filter.action.actionType,
 			conditions:  conds,
 			displayName: name,
@@ -141,49 +143,79 @@ func TestApplyAndCloseUdpBlock_V4AndV6(t *testing.T) {
 	assert.True(t, IsUdpBlockActive())
 	require.Len(t, env.addedSublayers, 1)
 	assert.Equal(t, uint16(0x8000), env.addedSublayers[0].weight)
-	require.Len(t, env.addedFilters, 2, "ApplyUdpBlock must install both IPv4 and IPv6 filters")
+	// v4: 3 permits (DNS 53, DHCP 67, 68) + 1 block = 4
+	// v6: 3 permits (DNS 53, DHCPv6 546, 547) + 1 block = 4
+	require.Len(t, env.addedFilters, 8, "ApplyUdpBlock must install DNS+DHCP permits and UDP block on both IPv4 and IPv6")
 
-	layers := []windows.GUID{env.addedFilters[0].layerKey, env.addedFilters[1].layerKey}
-	assert.Contains(t, layers, fwpmLayerALEAuthConnectV4)
-	assert.Contains(t, layers, fwpmLayerALEAuthConnectV6)
+	var v4PermitPorts, v6PermitPorts []uintptr
+	v4Blocks, v6Blocks := 0, 0
+	var allKeys []windows.GUID
 
 	for _, f := range env.addedFilters {
-		assert.Equal(t, uint32(fwpActionBlock), f.actionType)
+		allKeys = append(allKeys, f.filterKey)
 		assert.Equal(t, env.addedSublayers[0].sublayerKey, f.sublayerKey)
-		require.Len(t, f.conditions, 2)
-		assert.Equal(t, fwpmConditionIPProtocol, f.conditions[0].fieldKey)
-		assert.Equal(t, uint32(fwpMatchEqual), f.conditions[0].matchType)
-		assert.Equal(t, uintptr(17), f.conditions[0].conditionValue.value)
-		assert.Equal(t, fwpmConditionIPRemotePort, f.conditions[1].fieldKey)
-		assert.Equal(t, uint32(fwpMatchNotEqual), f.conditions[1].matchType)
-		assert.Equal(t, uintptr(53), f.conditions[1].conditionValue.value)
+		assert.Equal(t, uint32(fwpConditionValueTypeUInt8), f.weight.valueType)
+
+		if f.actionType == fwpActionPermit {
+			assert.Equal(t, uintptr(wfpUdpPermitWeight), f.weight.value, "exempt permit filters must outrank block filter")
+			assert.Equal(t, uint32(0), f.flags, "permit filters inside UDP block sublayer should not clear action right")
+			require.Len(t, f.conditions, 2)
+			assert.Equal(t, fwpmConditionIPProtocol, f.conditions[0].fieldKey)
+			assert.Equal(t, uint32(fwpMatchEqual), f.conditions[0].matchType)
+			assert.Equal(t, uintptr(17), f.conditions[0].conditionValue.value)
+			assert.Equal(t, fwpmConditionIPRemotePort, f.conditions[1].fieldKey)
+			assert.Equal(t, uint32(fwpMatchEqual), f.conditions[1].matchType)
+			if f.layerKey == fwpmLayerALEAuthConnectV4 {
+				v4PermitPorts = append(v4PermitPorts, f.conditions[1].conditionValue.value)
+			} else if f.layerKey == fwpmLayerALEAuthConnectV6 {
+				v6PermitPorts = append(v6PermitPorts, f.conditions[1].conditionValue.value)
+			}
+		} else {
+			assert.Equal(t, uint32(fwpActionBlock), f.actionType)
+			assert.Equal(t, uintptr(wfpUdpBlockWeight), f.weight.value)
+			require.Len(t, f.conditions, 1)
+			assert.Equal(t, fwpmConditionIPProtocol, f.conditions[0].fieldKey)
+			assert.Equal(t, uint32(fwpMatchEqual), f.conditions[0].matchType)
+			assert.Equal(t, uintptr(17), f.conditions[0].conditionValue.value)
+			if f.layerKey == fwpmLayerALEAuthConnectV4 {
+				v4Blocks++
+			} else if f.layerKey == fwpmLayerALEAuthConnectV6 {
+				v6Blocks++
+			}
+		}
 	}
+
+	assert.ElementsMatch(t, []uintptr{53, 67, 68}, v4PermitPorts, "IPv4 must exempt DNS (53) and DHCPv4 (67, 68)")
+	assert.ElementsMatch(t, []uintptr{53, 546, 547}, v6PermitPorts, "IPv6 must exempt DNS (53) and DHCPv6 (546, 547)")
+	assert.Equal(t, 1, v4Blocks)
+	assert.Equal(t, 1, v6Blocks)
 
 	// Idempotent second call should not add duplicate filters.
 	require.NoError(t, ApplyUdpBlock())
-	assert.Len(t, env.addedFilters, 2)
+	assert.Len(t, env.addedFilters, 8)
 
-	// CloseUdpBlock must delete BOTH filter keys, sublayer, and close engine.
+	// CloseUdpBlock must delete ALL filter keys, sublayer, and close engine.
 	CloseUdpBlock()
 	assert.False(t, IsUdpBlockActive())
-	assert.ElementsMatch(t, []windows.GUID{
-		env.addedFilters[0].filterKey,
-		env.addedFilters[1].filterKey,
-	}, env.deletedFilters)
+	assert.ElementsMatch(t, allKeys, env.deletedFilters)
 	assert.Equal(t, []windows.GUID{env.addedSublayers[0].sublayerKey}, env.deletedSublayer)
 	assert.Equal(t, env.openedEngines, env.closedEngines)
 }
 
 func TestApplyUdpBlock_RollsBackV4WhenV6Fails(t *testing.T) {
 	env := installMockWfp(t)
-	env.failFilterAt = 2 // V4 succeeds, V6 fails
+	env.failFilterAt = 5 // All 4 V4 filters succeed, first V6 permit fails
 
 	err := ApplyUdpBlock()
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "v6")
 	assert.False(t, IsUdpBlockActive())
-	require.Len(t, env.addedFilters, 1)
-	assert.Equal(t, []windows.GUID{env.addedFilters[0].filterKey}, env.deletedFilters)
+	require.Len(t, env.addedFilters, 4)
+	expectedDeleted := make([]windows.GUID, 0, 4)
+	for _, f := range env.addedFilters {
+		expectedDeleted = append(expectedDeleted, f.filterKey)
+	}
+	assert.ElementsMatch(t, expectedDeleted, env.deletedFilters)
 	assert.Equal(t, []windows.GUID{env.addedSublayers[0].sublayerKey}, env.deletedSublayer)
 	assert.Equal(t, env.openedEngines, env.closedEngines)
 }

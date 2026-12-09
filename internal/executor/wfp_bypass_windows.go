@@ -383,10 +383,27 @@ func rollbackUdpBlock(engine uintptr, filterKeys []windows.GUID, sublayerKey win
 	fwpmEngineCloseFn(engine)
 }
 
-// ApplyUdpBlock adds a dynamic WFP block sublayer and filters on BOTH
-// FWPM_LAYER_ALE_AUTH_CONNECT_V4 and FWPM_LAYER_ALE_AUTH_CONNECT_V6
-// for protocol UDP (17) where remote port != 53 (DNS). The session is dynamic
-// so Windows cleans it up automatically if the process exits or stops.
+var (
+	wfpUdpExemptPortsV4 = []uint16{53, 67, 68}    // DNS, DHCPv4 server, DHCPv4 client
+	wfpUdpExemptPortsV6 = []uint16{53, 546, 547}  // DNS, DHCPv6 client, DHCPv6 server
+)
+
+const (
+	wfpUdpPermitWeight uint8 = 10
+	wfpUdpBlockWeight  uint8 = 1
+)
+
+// ApplyUdpBlock adds a dynamic WFP sublayer and filters on BOTH
+// FWPM_LAYER_ALE_AUTH_CONNECT_V4 and FWPM_LAYER_ALE_AUTH_CONNECT_V6 that:
+//  1. Permit essential UDP protocols (DNS :53, DHCPv4 :67/:68, DHCPv6 :546/:547)
+//     at a higher filter weight (FWP_UINT8=10) inside this sublayer, and
+//  2. Block all other outbound UDP traffic (IPPROTO_UDP=17) at a lower weight
+//     (FWP_UINT8=1) so VoIP apps fast-fail UDP and fall back to TURN-over-TCP.
+//
+// Using explicit higher-weight PERMIT filters avoids WFP's same-fieldKey OR
+// evaluation quirk on multiple FWP_MATCH_NOT_EQUAL conditions and guarantees
+// Windows DHCP renewals and reconnects are never blocked while Lux is active.
+// The session is dynamic so Windows cleans it up automatically if the process exits.
 func ApplyUdpBlock() error {
 	udpBlockMu.Lock()
 	defer udpBlockMu.Unlock()
@@ -398,7 +415,7 @@ func ApplyUdpBlock() error {
 	if err != nil {
 		return fmt.Errorf("UTF16PtrFromString(UDP block session name): %w", err)
 	}
-	desc, err := windows.UTF16PtrFromString("Blocks IPv4 and IPv6 UDP traffic (except DNS) when upstream proxy lacks UDP support")
+	desc, err := windows.UTF16PtrFromString("Blocks IPv4 and IPv6 UDP traffic (except DNS and DHCP) when upstream proxy lacks UDP support")
 	if err != nil {
 		return fmt.Errorf("UTF16PtrFromString(UDP block session desc): %w", err)
 	}
@@ -434,13 +451,63 @@ func ApplyUdpBlock() error {
 	var filterKeys []windows.GUID
 	var filterIDs []uint64
 	for _, layer := range wfpAuthConnectLayers {
-		filterKey := newGUIDFn()
-		filterName, err := windows.UTF16PtrFromString(fmt.Sprintf("Lux UDP Block: Drop non-DNS UDP (%s)", layer.label))
+		exemptPorts := wfpUdpExemptPortsV4
+		if layer.guid == fwpmLayerALEAuthConnectV6 {
+			exemptPorts = wfpUdpExemptPortsV6
+		}
+		for _, port := range exemptPorts {
+			permitKey := newGUIDFn()
+			permitName, err := windows.UTF16PtrFromString(fmt.Sprintf("Lux UDP Block: Permit UDP/%d (%s)", port, layer.label))
+			if err != nil {
+				rollbackUdpBlock(engine, filterKeys, sublayerKey)
+				return fmt.Errorf("UTF16PtrFromString(UDP permit filter name %s/%d): %w", layer.label, port, err)
+			}
+			permitConds := [2]fwpmFilterCondition0{
+				{
+					fieldKey:  fwpmConditionIPProtocol,
+					matchType: fwpMatchEqual,
+					conditionValue: fwpConditionValue0{
+						valueType: fwpConditionValueTypeUInt8,
+						value:     17, // IPPROTO_UDP
+					},
+				},
+				{
+					fieldKey:  fwpmConditionIPRemotePort,
+					matchType: fwpMatchEqual,
+					conditionValue: fwpConditionValue0{
+						valueType: fwpConditionValueTypeUInt16,
+						value:     uintptr(port),
+					},
+				},
+			}
+			permitFilter := &fwpmFilter0{
+				filterKey:     permitKey,
+				displayData:   fwpmDisplayData0{name: permitName},
+				layerKey:      layer.guid,
+				sublayerKey:   sublayerKey,
+				weight:        fwpValue0{valueType: fwpConditionValueTypeUInt8, value: uintptr(wfpUdpPermitWeight)},
+				numConditions: 2,
+				conditions:    &permitConds[0],
+				action:        fwpmAction0{actionType: fwpActionPermit},
+			}
+			filterId, r := fwpmFilterAddFn(engine, permitFilter)
+			runtime.KeepAlive(permitName)
+			runtime.KeepAlive(&permitConds)
+			if r != 0 {
+				rollbackUdpBlock(engine, filterKeys, sublayerKey)
+				return fmt.Errorf("FwpmFilterAdd0 failed for UDP permit (%s/%d): 0x%08x", layer.label, port, r)
+			}
+			filterKeys = append(filterKeys, permitKey)
+			filterIDs = append(filterIDs, filterId)
+		}
+
+		blockKey := newGUIDFn()
+		blockName, err := windows.UTF16PtrFromString(fmt.Sprintf("Lux UDP Block: Drop non-DNS/DHCP UDP (%s)", layer.label))
 		if err != nil {
 			rollbackUdpBlock(engine, filterKeys, sublayerKey)
 			return fmt.Errorf("UTF16PtrFromString(UDP block filter name %s): %w", layer.label, err)
 		}
-		conditions := [2]fwpmFilterCondition0{
+		blockConds := [1]fwpmFilterCondition0{
 			{
 				fieldKey:  fwpmConditionIPProtocol,
 				matchType: fwpMatchEqual,
@@ -449,34 +516,25 @@ func ApplyUdpBlock() error {
 					value:     17, // IPPROTO_UDP
 				},
 			},
-			{
-				fieldKey:  fwpmConditionIPRemotePort,
-				matchType: fwpMatchNotEqual,
-				conditionValue: fwpConditionValue0{
-					valueType: fwpConditionValueTypeUInt16,
-					value:     53, // DNS
-				},
-			},
 		}
-		weight := fwpValue0{valueType: fwpEmptyValue}
-		filter := &fwpmFilter0{
-			filterKey:     filterKey,
-			displayData:   fwpmDisplayData0{name: filterName},
+		blockFilter := &fwpmFilter0{
+			filterKey:     blockKey,
+			displayData:   fwpmDisplayData0{name: blockName},
 			layerKey:      layer.guid,
 			sublayerKey:   sublayerKey,
-			weight:        weight,
-			numConditions: 2,
-			conditions:    &conditions[0],
+			weight:        fwpValue0{valueType: fwpConditionValueTypeUInt8, value: uintptr(wfpUdpBlockWeight)},
+			numConditions: 1,
+			conditions:    &blockConds[0],
 			action:        fwpmAction0{actionType: fwpActionBlock},
 		}
-		filterId, r := fwpmFilterAddFn(engine, filter)
-		runtime.KeepAlive(filterName)
-		runtime.KeepAlive(&conditions)
+		filterId, r := fwpmFilterAddFn(engine, blockFilter)
+		runtime.KeepAlive(blockName)
+		runtime.KeepAlive(&blockConds)
 		if r != 0 {
 			rollbackUdpBlock(engine, filterKeys, sublayerKey)
 			return fmt.Errorf("FwpmFilterAdd0 failed for UDP block (%s): 0x%08x", layer.label, r)
 		}
-		filterKeys = append(filterKeys, filterKey)
+		filterKeys = append(filterKeys, blockKey)
 		filterIDs = append(filterIDs, filterId)
 	}
 
@@ -485,7 +543,7 @@ func ApplyUdpBlock() error {
 		sublayerKey: sublayerKey,
 		filterKeys:  filterKeys,
 	}
-	log.Infoln(log.FormatLog(log.ExecutorPrefix, "WFP UDP block: activated v4+v6 (filterIds=%v)"), filterIDs)
+	log.Infoln(log.FormatLog(log.ExecutorPrefix, "WFP UDP block: activated v4+v6 (DNS+DHCP exempt, filterIds=%v)"), filterIDs)
 	return nil
 }
 

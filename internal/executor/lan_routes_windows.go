@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"strings"
 
+	"github.com/igoogolx/itun2socks/pkg/network_iface"
 	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 )
@@ -15,6 +16,7 @@ func isLuxTunWindowsAdapter(friendly, desc, tunName string) bool {
 	d := strings.ToLower(strings.TrimSpace(desc))
 	t := strings.ToLower(strings.TrimSpace(tunName))
 	return (t != "" && f == t) ||
+		network_iface.IsExcludedVirtualAdapter(friendly, desc) ||
 		strings.HasPrefix(f, "utun") ||
 		strings.Contains(d, "itun2socks") ||
 		strings.Contains(d, "wintun")
