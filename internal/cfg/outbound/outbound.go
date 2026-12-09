@@ -51,9 +51,17 @@ func New(option Option) (constant.Proxy, error) {
 	} else {
 		var selectedProxy map[string]any
 		for _, v := range option.Proxies {
-			if v["id"] == option.SelectedProxy {
+			if v != nil && v["id"] == option.SelectedProxy {
 				selectedProxy = v
 				break
+			}
+		}
+		if selectedProxy == nil && len(option.Proxies) > 0 {
+			for _, v := range option.Proxies {
+				if v != nil {
+					selectedProxy = v
+					break
+				}
 			}
 		}
 		if selectedProxy == nil {

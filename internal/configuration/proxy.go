@@ -15,6 +15,36 @@ func GetSelectedProxy() (map[string]any, error) {
 	}
 	return GetProxy(data.Selected.Proxy)
 }
+
+// EnsureValidSelectedProxy verifies that Selected.Proxy points to an existing
+// proxy entry. If it is empty or references a deleted/stale proxy ID while at
+// least one valid proxy exists, it auto-repairs Selected.Proxy to the first
+// available proxy ID and persists the updated config so /manager/start does not
+// fail with HTTP 500.
+func EnsureValidSelectedProxy() (string, error) {
+	data, err := Read()
+	if err != nil {
+		return "", err
+	}
+	for _, v := range data.Proxy {
+		if v != nil && v["id"] == data.Selected.Proxy && data.Selected.Proxy != "" {
+			return data.Selected.Proxy, nil
+		}
+	}
+	for _, v := range data.Proxy {
+		if v == nil {
+			continue
+		}
+		if id, ok := checkIsValidStr(v["id"]); ok {
+			data.Selected.Proxy = id
+			if err := Write(data); err != nil {
+				return id, err
+			}
+			return id, nil
+		}
+	}
+	return data.Selected.Proxy, nil
+}
 func GetProxy(id string) (map[string]any, error) {
 	data, err := Read()
 	if err != nil {

@@ -369,6 +369,11 @@ func ApplyRuntimeSettings(s configuration.SettingCfg) {
 func New() (Client, error) {
 	cResolver.DefaultResolver = nil
 	oscompat.ClearModeAdaptation()
+	if repairedID, err := configuration.EnsureValidSelectedProxy(); err != nil {
+		log.Warnln(log.FormatLog(log.ExecutorPrefix, "cannot verify selected proxy: %v"), err)
+	} else if repairedID != "" {
+		log.Debugln(log.FormatLog(log.ExecutorPrefix, "selected proxy verified: %s"), repairedID)
+	}
 	rawConfig, err := configuration.Read()
 	if err != nil {
 		return nil, err
