@@ -100,3 +100,26 @@ func TestNormalizeDomainPayloadAndApexMatching(t *testing.T) {
 	assert.True(t, rSuffix.Match("a.b.congregatio.info"))
 	assert.False(t, rSuffix.Match("notcongregatio.info"))
 }
+
+func TestProxyAllKeepsDirectAndRejectRules(t *testing.T) {
+	extra := []string{
+		"DOMAIN,imap.gmail.com,DIRECT",
+		"DOMAIN,ads.example.com,REJECT",
+		"DOMAIN,other.example.com,PROXY",
+	}
+	engine, err := New("proxy_all", extra)
+	assert.NoError(t, err)
+
+	// DIRECT and REJECT custom rules survive in proxy_all; PROXY custom rule is dropped
+	// (falls through to the built-in PROXY catch-all).
+	res, err := engine.Match("imap.gmail.com", constants.DomainRuleTypes)
+	assert.NoError(t, err)
+	assert.Equal(t, constants.PolicyDirect, res.GetPolicy())
+
+	res, err = engine.Match("ads.example.com", constants.DomainRuleTypes)
+	assert.NoError(t, err)
+	assert.Equal(t, constants.PolicyReject, res.GetPolicy())
+
+	_, err = engine.Match("other.example.com", constants.DomainRuleTypes)
+	assert.Equal(t, ErrNotFound, err)
+}
