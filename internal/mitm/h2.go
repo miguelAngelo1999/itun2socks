@@ -100,6 +100,7 @@ func (e *Engine) serveH2Request(
 	if matchedRule != nil {
 		policy = matchedRule.GetPolicy()
 	}
+	userRule := isURLRule && matchedRule != nil && matchedRule.IsUserRule()
 
 	if policy == constants.PolicyReject {
 		ruleDesc := formatRuleDesc(matchedRule)
@@ -126,7 +127,7 @@ func (e *Engine) serveH2Request(
 			return
 		}
 	}
-	resp, err := pool.get(policy).RoundTrip(outReq)
+	resp, err := pool.get(policy, userRule).RoundTrip(outReq)
 	if err != nil {
 		displayURL := FormatURLForLog(cleanURL, e.redactQueryEnabled())
 		log.Warnln(log.FormatLog(log.TcpPrefix, "[DIAL_FAIL] [MITM] %s %s%s via %s — %v"),

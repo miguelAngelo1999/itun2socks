@@ -95,6 +95,18 @@ func isPrivateNonTunIP(ip net.IP) bool {
 func NewTcpConn(ctx context.Context, metadata *C.Metadata, rule rule_engine.Rule, defaultInterface string) (net.Conn, error) {
 	policy := rule.GetPolicy()
 
+	// Routing precedence (see "PAC preference" design):
+	//   1. An explicit user rule from the Rules page ALWAYS wins. PAC must not
+	//      override it: a user DOMAIN,foo.com,PROXY still proxies even if the
+	//      proxy's PAC returns DIRECT, and a user DOMAIN,bar.com,DIRECT still
+	//      goes direct even if PAC returns PROXY. (DIRECT/REJECT user rules are
+	//      honored by their own dialers below; the PAC override we guard here is
+	//      the one that would otherwise divert a user PROXY/named-proxy rule.)
+	//   2. Otherwise, when a proxy has a PAC, the PAC decides DIRECT vs PROXY and
+	//      takes precedence over the built-in ruleset catch-all/defaults.
+	//   3. The built-in ruleset is the fallback when neither decides.
+	isUserRule := rule != nil && rule.IsUserRule()
+
 	// Per-proxy PAC: if the rule chose a named proxy (or selected PolicyProxy),
 	// consult that proxy's PAC before dialing — for BOTH hostnames (DNS/FakeIP/
 	// SNI) AND bare destination IPs (raw TCP in TUN mode). If the PAC says
@@ -110,7 +122,11 @@ func NewTcpConn(ctx context.Context, metadata *C.Metadata, rule rule_engine.Rule
 		evalHost = metadata.DstIP.String()
 	}
 	pacExplicitlyProxied := false
-	if proxyId != "" && evalHost != "" && !pac.DefaultRegistry.IsPacOnly(proxyId) {
+	// The PAC override is skipped entirely for explicit user rules so rule 1
+	// holds for BOTH manual-proxy-with-PAC (here) and PAC-only proxies (handled
+	// in the PacDynamic outbound, which is only reached when the policy itself is
+	// the proxy — never for a user DIRECT/REJECT rule).
+	if !isUserRule && proxyId != "" && evalHost != "" && !pac.DefaultRegistry.IsPacOnly(proxyId) {
 		port := fmt.Sprintf("%d", metadata.DstPort)
 		isTLS := metadata.DstPort == 443
 		if pac.DefaultRegistry.ShouldDirect(proxyId, evalHost, port, isTLS) {
@@ -146,6 +162,14 @@ func NewTcpConn(ctx context.Context, metadata *C.Metadata, rule rule_engine.Rule
 	connDialer, err := GetProxy(policy)
 	if err != nil {
 		return nil, err
+	}
+	// For an explicit user PROXY/named-proxy rule, tell a PAC-only outbound
+	// (PacDynamic) that the user intends this to be proxied: it must route via a
+	// PAC-selected upstream and must not silently fall back to DIRECT just
+	// because the PAC returned DIRECT. This mirrors the manual-proxy-with-PAC
+	// override skip above, so BOTH proxy kinds obey the same precedence.
+	if isUserRule && policy != constants.PolicyDirect && policy != constants.PolicyReject {
+		ctx = pac.WithExplicitUserProxy(ctx)
 	}
 	// Proxy connections must NOT be bound to a specific interface.
 	// DefaultInterface is set globally (to en0), but proxy servers may be

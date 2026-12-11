@@ -229,6 +229,7 @@ func (r routeTestRule) Value() string               { return "" }
 func (r routeTestRule) GetPolicy() constants.Policy { return r.policy }
 func (r routeTestRule) Type() constants.RuleType    { return constants.RuleBuiltIn }
 func (r routeTestRule) Valid() bool                 { return true }
+func (r routeTestRule) IsUserRule() bool            { return false }
 
 func newLuxWigTestTLSOrigin(t *testing.T, dnsNames []string, handler http.Handler) (*httptest.Server, *x509.CertPool) {
 	t.Helper()
@@ -293,7 +294,7 @@ func TestLuxWig_MITMEndToEndH1H2AndWebSocket(t *testing.T) {
 	mitmEng.SetRootCAsFunc(func() *x509.CertPool { return originRoots })
 	re, _ := rule_engine.New("custom_rules", nil)
 	mitmEng.SetCallbacks(
-		func(ctx context.Context, meta *C.Metadata, policy constants.Policy) (net.Conn, error) {
+		func(ctx context.Context, meta *C.Metadata, policy constants.Policy, userRule bool) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "tcp", origin.Listener.Addr().String())
 		},
 		re.MatchURL,

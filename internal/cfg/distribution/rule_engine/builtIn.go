@@ -34,6 +34,11 @@ func (p builtIn) Valid() bool {
 	return true
 }
 
+// IsUserRule is always false: built-in catch-all rules are never user-authored.
+func (p builtIn) IsUserRule() bool {
+	return false
+}
+
 func newBuiltIn(payload string, policy constants.Policy) (*builtIn, error) {
 	rule := &builtIn{constants.RuleBuiltIn, payload, policy}
 	if !rule.Valid() {

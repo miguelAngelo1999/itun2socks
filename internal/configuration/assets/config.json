@@ -4,7 +4,7 @@
   "rules": [],
   "selected": {
     "proxy": "",
-    "rule": "proxy_all"
+    "rule": "custom_rules"
   },
   "setting": {
     "lightClientMode": true,

@@ -13,6 +13,7 @@ import (
 // UrlRule matches a full HTTP/HTTPS/WS/WSS URL after TLS decryption (or on
 // plain HTTP requests) using URL-PREFIX, URL-KEYWORD, or URL-REGEX.
 type UrlRule struct {
+	userAuthored
 	RuleType constants.RuleType `json:"ruleType"`
 	Payload  string             `json:"payload"`
 	Policy   constants.Policy   `json:"policy"`

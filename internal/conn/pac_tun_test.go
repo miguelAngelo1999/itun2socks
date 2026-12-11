@@ -48,8 +48,9 @@ func (r *recordingProxyAdapter) DialContext(_ context.Context, metadata *C.Metad
 }
 
 type testBuiltInRule struct {
-	policy constants.Policy
-	rtype  constants.RuleType
+	policy   constants.Policy
+	rtype    constants.RuleType
+	userRule bool
 }
 
 func (r testBuiltInRule) Match(string) bool           { return true }
@@ -57,6 +58,7 @@ func (r testBuiltInRule) Value() string               { return "" }
 func (r testBuiltInRule) GetPolicy() constants.Policy { return r.policy }
 func (r testBuiltInRule) Type() constants.RuleType    { return r.rtype }
 func (r testBuiltInRule) Valid() bool                 { return true }
+func (r testBuiltInRule) IsUserRule() bool            { return r.userRule }
 
 var _ rule_engine.Rule = testBuiltInRule{}
 

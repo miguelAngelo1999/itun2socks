@@ -11,6 +11,7 @@ import (
 )
 
 type Domain struct {
+	userAuthored
 	RuleType constants.RuleType `json:"ruleType"`
 	Payload  string             `json:"payload"`
 	Policy   constants.Policy   `json:"policy"`
@@ -69,7 +70,7 @@ func NormalizeDomainPayload(ruleType constants.RuleType, raw string) string {
 
 func NewDomainRule(ruleType constants.RuleType, payload string, policy constants.Policy) (*Domain, error) {
 	normalized := NormalizeDomainPayload(ruleType, payload)
-	rule := &Domain{ruleType, normalized, policy}
+	rule := &Domain{RuleType: ruleType, Payload: normalized, Policy: policy}
 
 	if !rule.Valid() {
 		return nil, fmt.Errorf("invalid domain rule")

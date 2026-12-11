@@ -50,7 +50,7 @@ func TestMigrateLegacyChineseConfig(t *testing.T) {
 	assert.Equal(t, "custom_rules", cfg.SelectedRuleset)
 }
 
-func TestMigrateLegacyChineseConfig_NoCustomRulesFallsBackToProxyAll(t *testing.T) {
+func TestMigrateLegacyChineseConfig_NoCustomRulesFallsBackToCustomRules(t *testing.T) {
 	c := &Config{}
 	c.Selected.Rule = "proxy_gfw"
 	c.Setting.Dns.Server.Boost = []string{"tcp://114.114.114.114:53", "tcp://119.29.29.29:53"}
@@ -58,7 +58,8 @@ func TestMigrateLegacyChineseConfig_NoCustomRulesFallsBackToProxyAll(t *testing.
 
 	changed := sanitizeLegacyChineseConfig(c)
 	assert.True(t, changed)
-	assert.Equal(t, "proxy_all", c.Selected.Rule)
+	// custom_rules is now the default mode even when the user has no custom rules.
+	assert.Equal(t, "custom_rules", c.Selected.Rule)
 	assert.Equal(t, []string{"system://auto", "tcp://1.1.1.1:53", "tcp://8.8.8.8:53"}, c.Setting.Dns.Server.Boost)
 	assert.Equal(t, []string{"system://auto"}, c.Setting.Dns.Server.Local)
 	assert.Equal(t, []string{"tcp://1.1.1.1:53", "tcp://8.8.8.8:53"}, c.Setting.Dns.Server.Remote)

@@ -236,17 +236,16 @@ func sanitizeLegacyChineseConfig(c *Config) bool {
 	}
 
 	if c.Selected.Rule == "bypass_cn" || c.Selected.Rule == "proxy_gfw" {
-		if len(c.CustomizedRules) > 0 || len(c.Rules) > 0 {
-			c.Selected.Rule = "custom_rules"
-		} else {
-			c.Selected.Rule = "proxy_all"
-		}
+		// custom_rules is the default mode: it honors every user-authored rule
+		// (including PROXY/named-proxy) so an explicit rule can always override
+		// PAC, while its built-in set stays identical to proxy_all.
+		c.Selected.Rule = "custom_rules"
 		changed = true
 	}
 	if c.SelectedRuleset == "bypass_cn" || c.SelectedRuleset == "proxy_gfw" {
 		c.SelectedRuleset = c.Selected.Rule
 		if c.SelectedRuleset == "" {
-			c.SelectedRuleset = "proxy_all"
+			c.SelectedRuleset = "custom_rules"
 		}
 		changed = true
 	}

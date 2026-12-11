@@ -14,6 +14,30 @@ type Rule interface {
 	GetPolicy() constants.Policy
 	Type() constants.RuleType
 	Valid() bool
+	// IsUserRule reports whether this rule was authored by the user in the Rules
+	// page (as opposed to a built-in catch-all or a built-in ruleset item).
+	//
+	// This distinction drives routing precedence: an explicit user rule always
+	// wins over a proxy's PAC verdict, whereas a built-in rule yields to PAC.
+	IsUserRule() bool
+}
+
+// userAuthored is embedded by every concrete rule type to carry (and expose)
+// the "authored in the Rules page" flag without each type re-declaring it.
+// A rule is user-authored only when markUserAuthored has been called on it,
+// which parseToParsedRules does for rules coming from the user's extra rules
+// list and never for built-in ruleset items.
+type userAuthored struct {
+	userRule bool
+}
+
+func (u *userAuthored) IsUserRule() bool  { return u != nil && u.userRule }
+func (u *userAuthored) markUserAuthored() { u.userRule = true }
+
+// userRuleMarker is implemented by every concrete rule so parseToParsedRules can
+// flag a freshly parsed user rule regardless of its concrete type.
+type userRuleMarker interface {
+	markUserAuthored()
 }
 
 type Engine struct {
