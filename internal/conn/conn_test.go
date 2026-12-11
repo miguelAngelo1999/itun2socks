@@ -101,7 +101,6 @@ func (d *dummyRule) Value() string              { return "" }
 func (d *dummyRule) GetPolicy() constants.Policy { return d.policy }
 func (d *dummyRule) Type() constants.RuleType   { return "" }
 func (d *dummyRule) Valid() bool                { return true }
-func (d *dummyRule) IsUserRule() bool           { return false }
 
 func TestNewUdpConnFallbackToDirect(t *testing.T) {
 	proxies = nil

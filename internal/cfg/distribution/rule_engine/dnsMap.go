@@ -15,7 +15,6 @@ import (
 var dnsDefaultTTL uint32 = 600
 
 type DnsMap struct {
-	userAuthored
 	RuleType   constants.RuleType `json:"ruleType"`
 	Payload    string             `json:"payload"`
 	domainTrie *trie.DomainTrie
@@ -98,7 +97,7 @@ func NewDnsMapRule(payload string, policy constants.Policy) (*DnsMap, error) {
 	}
 
 	domainTrie := trie.New()
-	rule := &DnsMap{RuleType: constants.RuleDnsMap, Payload: payload, domainTrie: domainTrie, domain: chunks[0], ip: chunks[1], Policy: policy}
+	rule := &DnsMap{constants.RuleDnsMap, payload, domainTrie, chunks[0], chunks[1], policy}
 	if !rule.Valid() {
 		return nil, fmt.Errorf("invalid DNS-MAP rule")
 	}

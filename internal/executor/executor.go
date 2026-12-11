@@ -308,8 +308,7 @@ func newMixed() (Client, error) {
 var mitmInitOnce sync.Once
 
 type staticPolicyRule struct {
-	policy   constants.Policy
-	userRule bool
+	policy constants.Policy
 }
 
 func (s staticPolicyRule) Match(string) bool           { return true }
@@ -317,13 +316,12 @@ func (s staticPolicyRule) Value() string               { return "" }
 func (s staticPolicyRule) GetPolicy() constants.Policy { return s.policy }
 func (s staticPolicyRule) Type() constants.RuleType    { return constants.RuleBuiltIn }
 func (s staticPolicyRule) Valid() bool                 { return true }
-func (s staticPolicyRule) IsUserRule() bool            { return s.userRule }
 
 func initMitmCallbacks() {
 	mitmInitOnce.Do(func() {
 		mitm.DefaultEngine.SetCallbacks(
-			func(ctx context.Context, meta *C.Metadata, policy constants.Policy, userRule bool) (net.Conn, error) {
-				return conn.NewTcpConn(ctx, meta, staticPolicyRule{policy: policy, userRule: userRule}, network_iface.GetDefaultInterfaceName())
+			func(ctx context.Context, meta *C.Metadata, policy constants.Policy) (net.Conn, error) {
+				return conn.NewTcpConn(ctx, meta, staticPolicyRule{policy: policy}, network_iface.GetDefaultInterfaceName())
 			},
 			func(fullURL string) (rule_engine.Rule, error) {
 				eng := matcher.GetRuleEngine()

@@ -70,8 +70,7 @@ func installPacPrecedenceProxies(t *testing.T, pacURL string) (squid, direct *re
 }
 
 // userRule builds an explicit user-authored rule (as if added in the Rules page)
-// for the given condition/policy, using the real rule engine so IsUserRule() is
-// set exactly as production sets it.
+// for the given condition/policy using the real rule engine.
 func userRule(t *testing.T, line string) rule_engine.Rule {
 	t.Helper()
 	// custom_rules keeps every user rule (DIRECT/PROXY/REJECT), matching the
@@ -79,18 +78,17 @@ func userRule(t *testing.T, line string) rule_engine.Rule {
 	rules, err := rule_engine.Parse("custom_rules", []string{line})
 	require.NoError(t, err)
 	require.NotEmpty(t, rules)
-	r := rules[0]
-	require.True(t, r.IsUserRule(), "rule %q must be flagged user-authored", line)
-	return r
+	return rules[0]
 }
 
-// Test 2: an explicit user PROXY rule must win over a PAC DIRECT verdict.
-func TestNewTcpConn_UserProxyRuleOverridesPacDirect(t *testing.T) {
+// Test 2: when a user rule routes a domain to a proxy that has a PAC, that
+// proxy's PAC rules prevail (e.g. PAC DIRECT is obeyed).
+func TestNewTcpConn_UserProxyRuleObeysProxyPac(t *testing.T) {
 	srv := pacPrecedenceServer()
 	defer srv.Close()
 	squid, direct := installPacPrecedenceProxies(t, srv.URL)
 
-	// PAC says foo.com -> DIRECT, but the user explicitly added foo.com -> PROXY.
+	// PAC says foo.com -> DIRECT; routing foo.com to the PAC proxy obeys its PAC.
 	rule := userRule(t, "DOMAIN-SUFFIX,foo.com,PROXY")
 	c, err := NewTcpConn(context.Background(), &C.Metadata{
 		NetWork: C.TCP,
@@ -100,8 +98,8 @@ func TestNewTcpConn_UserProxyRuleOverridesPacDirect(t *testing.T) {
 	require.NoError(t, err)
 	_ = c.Close()
 
-	assert.Equal(t, 1, squid.dialed, "user PROXY rule must proxy despite PAC DIRECT")
-	assert.Equal(t, 0, direct.dialed, "user PROXY rule must NOT be diverted DIRECT by PAC")
+	assert.Equal(t, 1, direct.dialed, "proxy's PAC DIRECT must prevail when routed to a PAC proxy")
+	assert.Equal(t, 0, squid.dialed, "proxy's PAC DIRECT must not hit the proxy")
 }
 
 // Test 3: an explicit user DIRECT rule must win over a PAC PROXY verdict.

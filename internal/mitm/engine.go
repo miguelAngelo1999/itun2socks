@@ -73,7 +73,7 @@ type Engine struct {
 	skipTrustCheck bool // true only in unit tests
 
 	// Runtime hooks wired by executor / routes (mockable in tests).
-	dialPolicyFunc         func(ctx context.Context, meta *C.Metadata, policy constants.Policy, userRule bool) (net.Conn, error)
+	dialPolicyFunc         func(ctx context.Context, meta *C.Metadata, policy constants.Policy) (net.Conn, error)
 	matchURLFunc           func(fullURL string) (rule_engine.Rule, error)
 	resolvePolicyLabelFunc func(policy constants.Policy) string
 	rootCAsFunc            func() *x509.CertPool
@@ -118,7 +118,7 @@ func NewEngine(caDir string) *Engine {
 
 // SetCallbacks wires Lux's routing, dialing, policy formatting, and CA pool hooks.
 func (e *Engine) SetCallbacks(
-	dialPolicy func(ctx context.Context, meta *C.Metadata, policy constants.Policy, userRule bool) (net.Conn, error),
+	dialPolicy func(ctx context.Context, meta *C.Metadata, policy constants.Policy) (net.Conn, error),
 	matchURL func(fullURL string) (rule_engine.Rule, error),
 	resolvePolicyLabel func(policy constants.Policy) string,
 ) {
@@ -539,14 +539,14 @@ func (e *Engine) policyLabel(policy constants.Policy) string {
 	return string(policy)
 }
 
-func (e *Engine) dialPolicy(ctx context.Context, meta *C.Metadata, policy constants.Policy, userRule bool) (net.Conn, error) {
+func (e *Engine) dialPolicy(ctx context.Context, meta *C.Metadata, policy constants.Policy) (net.Conn, error) {
 	e.mu.RLock()
 	fn := e.dialPolicyFunc
 	e.mu.RUnlock()
 	if fn == nil {
 		return nil, fmt.Errorf("MITM dialPolicy callback not initialized")
 	}
-	return fn(ctx, meta, policy, userRule)
+	return fn(ctx, meta, policy)
 }
 
 func (e *Engine) getRootCAs() *x509.CertPool {
@@ -572,42 +572,32 @@ func (e *Engine) getRootCAs() *x509.CertPool {
 // lifetime of a single client MITM connection so requests on the same H1/H2
 // connection can independently route to DIRECT, PROXY, or named proxies while
 // keeping keep-alive pooling and preserving the calling app's ProcessPath.
-type transportKey struct {
-	policy   constants.Policy
-	userRule bool
-}
-
 type policyTransportPool struct {
 	engine     *Engine
 	baseMeta   *C.Metadata
 	mu         sync.Mutex
-	transports map[transportKey]*http.Transport
+	transports map[constants.Policy]*http.Transport
 }
 
 func newPolicyTransportPool(e *Engine, baseMeta *C.Metadata) *policyTransportPool {
 	return &policyTransportPool{
 		engine:     e,
 		baseMeta:   baseMeta,
-		transports: make(map[transportKey]*http.Transport),
+		transports: make(map[constants.Policy]*http.Transport),
 	}
 }
 
-// get returns (and caches) the transport for a routing policy. userRule marks
-// that the policy came from an explicit user URL rule, so dialPolicy lets it
-// override the proxy's PAC verdict. Transports are keyed by both so a user-rule
-// dial and a default dial to the same policy never share a routing decision.
-func (p *policyTransportPool) get(policy constants.Policy, userRule bool) *http.Transport {
+func (p *policyTransportPool) get(policy constants.Policy) *http.Transport {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	key := transportKey{policy: policy, userRule: userRule}
-	if tr, ok := p.transports[key]; ok {
+	if tr, ok := p.transports[policy]; ok {
 		return tr
 	}
 	tr := &http.Transport{
 		Proxy: nil, // Routing is handled explicitly by Lux's dialPolicy!
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			reqMeta := buildRequestMetadata(p.baseMeta, addr)
-			return p.engine.dialPolicy(ctx, reqMeta, policy, userRule)
+			return p.engine.dialPolicy(ctx, reqMeta, policy)
 		},
 		TLSClientConfig: &tls.Config{
 			RootCAs: p.engine.getRootCAs(),
@@ -619,7 +609,7 @@ func (p *policyTransportPool) get(policy constants.Policy, userRule bool) *http.
 		ExpectContinueTimeout: 1 * time.Second,
 		DisableCompression:    true, // Preserve origin Content-Encoding transparently
 	}
-	p.transports[key] = tr
+	p.transports[policy] = tr
 	return tr
 }
 

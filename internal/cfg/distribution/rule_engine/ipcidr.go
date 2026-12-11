@@ -8,7 +8,6 @@ import (
 )
 
 type IpCidr struct {
-	userAuthored
 	RuleType constants.RuleType `json:"ruleType"`
 	Payload  string             `json:"payload"`
 	prefix   netip.Prefix
@@ -49,5 +48,5 @@ func NewIpCidrRule(payload string, policy constants.Policy) (*IpCidr, error) {
 		return nil, fmt.Errorf("invalid ipcidr payload: %s, err:%s", payload, err)
 	}
 
-	return &IpCidr{RuleType: constants.RuleIpCidr, Payload: payload, prefix: prefix, Policy: policy}, nil
+	return &IpCidr{constants.RuleIpCidr, payload, prefix, policy}, nil
 }

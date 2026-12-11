@@ -121,11 +121,6 @@ func parseToParsedRules(name string, extraRules []string, knownProxyIds []string
 				continue
 			}
 		}
-		// These rules come from the user's Rules page. Flag them so routing can
-		// let an explicit user rule override a proxy's PAC verdict.
-		if m, ok := rule.(userRuleMarker); ok {
-			m.markUserAuthored()
-		}
 		rules = append(rules, ParsedRule{Rule: rule, Protocol: protocol})
 	}
 	for _, line := range builtInItems {

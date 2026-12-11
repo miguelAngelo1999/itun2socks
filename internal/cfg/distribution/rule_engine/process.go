@@ -12,7 +12,6 @@ import (
 )
 
 type Process struct {
-	userAuthored
 	RuleType constants.RuleType `json:"ruleType"`
 	Payload  string             `json:"payload"`
 	Policy   constants.Policy   `json:"policy"`
@@ -51,7 +50,7 @@ func (p Process) Valid() bool {
 }
 
 func NewProcessRule(ruleType constants.RuleType, payload string, policy constants.Policy) (*Process, error) {
-	rule := &Process{RuleType: ruleType, Payload: strings.TrimSpace(payload), Policy: policy}
+	rule := &Process{ruleType, strings.TrimSpace(payload), policy}
 	if !rule.Valid() {
 		return nil, fmt.Errorf("invalid process rule")
 	}

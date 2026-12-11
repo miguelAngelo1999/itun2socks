@@ -262,19 +262,6 @@ func (r *Registry) IsPacOnly(proxyId string) bool {
 	return e != nil && e.pacOnly
 }
 
-// Upstreams returns all non-DIRECT proxy directives declared by the compiled PAC
-// for proxy [proxyId] (used when an explicit user PROXY rule overrides a PAC
-// DIRECT verdict on a PAC-only proxy).
-func (r *Registry) Upstreams(proxyId string) []Directive {
-	r.mu.RLock()
-	e := r.entries[proxyId]
-	r.mu.RUnlock()
-	if e == nil || e.compiled == nil {
-		return nil
-	}
-	return e.compiled.ExtractUpstreams()
-}
-
 // FormatEvalURL builds the FindProxyForURL(url, host) url argument cleanly for
 // hostnames, IPv4 literals, and IPv6 literals. Standard HTTP/HTTPS ports (:80 /
 // :443) are omitted to match browser PAC behavior; non-standard ports (e.g.

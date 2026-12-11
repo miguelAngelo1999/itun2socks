@@ -162,34 +162,6 @@ func (p *PacDynamic) DialContext(ctx context.Context, metadata *C.Metadata, opts
 
 	// The PAC may return an ordered failover list; try each in order.
 	directives := pac.ParseDirectives(directive)
-
-	// Explicit user PROXY/named-proxy rules from the Rules page must win over the
-	// PAC verdict: when the user said "proxy this", a PAC DIRECT must not divert
-	// the connection direct. Drop DIRECT directives; if the PAC returned
-	// DIRECT-only for this host, fall back to the PAC's declared proxy upstreams
-	// so the user's explicit PROXY rule actually proxies the request. Only fail
-	// if the PAC declares no proxy upstream at all (never silently leak DIRECT).
-	if pac.IsExplicitUserProxy(ctx) {
-		filtered := directives[:0:0]
-		for _, d := range directives {
-			if !d.IsDirect() {
-				filtered = append(filtered, d)
-			}
-		}
-		if len(filtered) == 0 {
-			for _, u := range pac.DefaultRegistry.Upstreams(p.proxyId) {
-				if !u.IsDirect() {
-					filtered = append(filtered, u)
-				}
-			}
-		}
-		if len(filtered) == 0 {
-			recordPacIncident("pac-user-proxy-no-upstream", fmt.Sprintf("explicit user PROXY rule but PAC returned DIRECT-only for proxy %s (dest %s)", p.proxyId, host))
-			return nil, fmt.Errorf("pac-dynamic: explicit user PROXY rule for %s but PAC offers no upstream (would leak DIRECT)", host)
-		}
-		directives = filtered
-	}
-
 	var lastErr error
 	for idx, d := range directives {
 		if d.IsDirect() {

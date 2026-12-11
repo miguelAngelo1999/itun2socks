@@ -251,8 +251,7 @@ func (e *Engine) probeUpstreamTLS(
 	defer cancel()
 
 	probeMeta := buildRequestMetadata(baseMeta, net.JoinHostPort(hostOnly, portStr))
-	// Reachability/mTLS probe only: route by policy, no user-rule PAC override.
-	rawConn, err := e.dialPolicy(probeCtx, probeMeta, policy, false)
+	rawConn, err := e.dialPolicy(probeCtx, probeMeta, policy)
 	if err != nil {
 		// Don't permanently cache transient dial errors; allow caller to proceed.
 		return upstreamProbeOK, nil
@@ -344,7 +343,6 @@ func (e *Engine) processDecryptedStreamH1(
 		if matchedRule != nil {
 			policy = matchedRule.GetPolicy()
 		}
-		userRule := isURLRule && matchedRule != nil && matchedRule.IsUserRule()
 
 		if policy == constants.PolicyReject {
 			ruleDesc := formatRuleDesc(matchedRule)
@@ -380,7 +378,7 @@ func (e *Engine) processDecryptedStreamH1(
 				return
 			}
 		}
-		resp, err := pool.get(policy, userRule).RoundTrip(outReq)
+		resp, err := pool.get(policy).RoundTrip(outReq)
 		if err != nil {
 			displayURL := FormatURLForLog(evalURL, e.redactQueryEnabled())
 			log.Warnln(log.FormatLog(log.TcpPrefix, "[DIAL_FAIL] [MITM] %s %s%s via %s — %v"),
@@ -460,7 +458,7 @@ func (e *Engine) HandlePlainHTTPProxyRequest(req *http.Request, procPath string)
 			return BuildPlainHTTPBlockResponse(req, ruleDesc, displayURL), true
 		}
 	}
-	resp, err := pool.get(policy, matchedRule.IsUserRule()).RoundTrip(outReq)
+	resp, err := pool.get(policy).RoundTrip(outReq)
 	if err != nil {
 		displayURL := FormatURLForLog(fullURL, e.redactQueryEnabled())
 		log.Warnln(log.FormatLog(log.TcpPrefix, "[DIAL_FAIL] %s %s%s via %s — %v"),
@@ -509,7 +507,6 @@ func (e *Engine) handleWebSocketUpgrade(
 	if matchedRule != nil {
 		policy = matchedRule.GetPolicy()
 	}
-	userRule := isURLRule && matchedRule != nil && matchedRule.IsUserRule()
 
 	dialAddr := urlHost
 	if _, _, err := net.SplitHostPort(dialAddr); err != nil {
@@ -522,7 +519,7 @@ func (e *Engine) handleWebSocketUpgrade(
 	dialHost, _, _ := net.SplitHostPort(dialAddr)
 
 	reqMeta := buildRequestMetadata(meta, dialAddr)
-	rawUpstream, err := e.dialPolicy(ctx, reqMeta, policy, userRule)
+	rawUpstream, err := e.dialPolicy(ctx, reqMeta, policy)
 	if err != nil {
 		displayURL := FormatURLForLog(evalURL, e.redactQueryEnabled())
 		log.Warnln(log.FormatLog(log.TcpPrefix, "[DIAL_FAIL] [MITM] [WSS] %s%s via %s — %v"),

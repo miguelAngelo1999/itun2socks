@@ -36,7 +36,6 @@ func (r testPolicyRule) Value() string               { return "" }
 func (r testPolicyRule) GetPolicy() constants.Policy { return r.policy }
 func (r testPolicyRule) Type() constants.RuleType    { return constants.RuleBuiltIn }
 func (r testPolicyRule) Valid() bool                 { return true }
-func (r testPolicyRule) IsUserRule() bool            { return false }
 
 // newOriginTLSServer creates an HTTPS (H2 + H1) test origin server whose cert is
 // valid for dnsName, returning the server and its root CA cert pool.
@@ -177,7 +176,7 @@ func TestMITM_H2MultiPolicyRoutingAndGRPCTrailers(t *testing.T) {
 		"URL-PREFIX,https://video.example.test/grpc.,DIRECT",
 	})
 	eng.SetCallbacks(
-		func(ctx context.Context, meta *C.Metadata, policy constants.Policy, userRule bool) (net.Conn, error) {
+		func(ctx context.Context, meta *C.Metadata, policy constants.Policy) (net.Conn, error) {
 			addr := proxyOrigin.Listener.Addr().String()
 			if policy == constants.PolicyDirect {
 				addr = directOrigin.Listener.Addr().String()
@@ -387,7 +386,7 @@ func TestMITM_WebSocketUpgradeAndFrameHook(t *testing.T) {
 	eng.SetRootCAsFunc(func() *x509.CertPool { return originPool })
 	re, _ := rule_engine.New("bypass_cn", rules)
 	eng.SetCallbacks(
-		func(ctx context.Context, meta *C.Metadata, policy constants.Policy, userRule bool) (net.Conn, error) {
+		func(ctx context.Context, meta *C.Metadata, policy constants.Policy) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "tcp", wsLn.Addr().String())
 		},
 		re.MatchURL,
@@ -481,7 +480,7 @@ func TestMITM_ProcessScopedAutoSpliceAndNonWebALPN(t *testing.T) {
 	})
 	// Bypass mTLS probe by returning error from dialPolicy (safe fallback).
 	eng.SetCallbacks(
-		func(ctx context.Context, meta *C.Metadata, policy constants.Policy, userRule bool) (net.Conn, error) {
+		func(ctx context.Context, meta *C.Metadata, policy constants.Policy) (net.Conn, error) {
 			return nil, io.EOF
 		},
 		nil,
@@ -600,7 +599,7 @@ func TestHandleConnTargetedScopeSkipsUntargeted(t *testing.T) {
 	})
 	dialCalled := false
 	eng.SetCallbacks(
-		func(ctx context.Context, meta *C.Metadata, policy constants.Policy, userRule bool) (net.Conn, error) {
+		func(ctx context.Context, meta *C.Metadata, policy constants.Policy) (net.Conn, error) {
 			dialCalled = true
 			return nil, io.EOF
 		},
@@ -641,7 +640,7 @@ func TestHandleConnUpstreamTLSFailureFallsBackToRawSplice(t *testing.T) {
 		RedactUrlQuery:     true,
 	})
 	eng.SetCallbacks(
-		func(ctx context.Context, meta *C.Metadata, policy constants.Policy, userRule bool) (net.Conn, error) {
+		func(ctx context.Context, meta *C.Metadata, policy constants.Policy) (net.Conn, error) {
 			upClient, upServer := net.Pipe()
 			go func() {
 				// Simulate a broken/reset upstream TLS handshake (e.g. DNAT asymmetric path).
