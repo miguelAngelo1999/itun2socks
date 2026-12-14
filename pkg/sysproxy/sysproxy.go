@@ -102,21 +102,24 @@ func clearEnvProxy() {
 }
 
 // RequiredCAEnvVars lists the core environment variables that Node.js,
-// Electron, OpenSSL, Go, Python requests, and curl read to trust custom CAs.
+// Electron, OpenSSL, Go, Python requests, curl, and Antigravity read to trust custom CAs.
 var RequiredCAEnvVars = []string{
 	"NODE_EXTRA_CA_CERTS",
 	"SSL_CERT_FILE",
 	"REQUESTS_CA_BUNDLE",
 	"CURL_CA_BUNDLE",
+	"AGY_CA_CERT",
 }
 
 // AllCAEnvVars lists all CA bundle environment variables Lux populates so
-// Node/Electron, OpenSSL/Go, Python, curl, Deno, and AWS CLI trust OS roots.
+// Node/Electron, OpenSSL/Go, Python, curl, Antigravity, Deno, and AWS CLI trust OS roots.
 var AllCAEnvVars = []string{
 	"NODE_EXTRA_CA_CERTS",
 	"SSL_CERT_FILE",
 	"REQUESTS_CA_BUNDLE",
 	"CURL_CA_BUNDLE",
+	"AGY_CA_CERT",
+	"AGY_LLM_GATEWAY_CA_CERT",
 	"DENO_CERT",
 	"AWS_CA_BUNDLE",
 }

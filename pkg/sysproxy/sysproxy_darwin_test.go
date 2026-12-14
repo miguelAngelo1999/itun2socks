@@ -302,12 +302,14 @@ func TestFilterTrustedDarwinCerts(t *testing.T) {
 
 func TestCAEnvVarListsIncludeNodeAndRuntimes(t *testing.T) {
 	needAll := map[string]bool{
-		"NODE_EXTRA_CA_CERTS": false,
-		"SSL_CERT_FILE":       false,
-		"REQUESTS_CA_BUNDLE":  false,
-		"CURL_CA_BUNDLE":      false,
-		"DENO_CERT":           false,
-		"AWS_CA_BUNDLE":       false,
+		"NODE_EXTRA_CA_CERTS":     false,
+		"SSL_CERT_FILE":           false,
+		"REQUESTS_CA_BUNDLE":      false,
+		"CURL_CA_BUNDLE":          false,
+		"AGY_CA_CERT":             false,
+		"AGY_LLM_GATEWAY_CA_CERT": false,
+		"DENO_CERT":               false,
+		"AWS_CA_BUNDLE":           false,
 	}
 	for _, k := range AllCAEnvVars {
 		if _, ok := needAll[k]; ok {
@@ -324,6 +326,7 @@ func TestCAEnvVarListsIncludeNodeAndRuntimes(t *testing.T) {
 		"SSL_CERT_FILE":       false,
 		"REQUESTS_CA_BUNDLE":  false,
 		"CURL_CA_BUNDLE":      false,
+		"AGY_CA_CERT":         false,
 	}
 	for _, k := range RequiredCAEnvVars {
 		if _, ok := needReq[k]; ok {
