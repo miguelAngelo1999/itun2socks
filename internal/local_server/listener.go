@@ -2,6 +2,8 @@ package local_server
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"strings"
@@ -155,28 +157,37 @@ func (l *Listener) Start() error {
 			continue
 		}
 		_ = l.tcpListener.Close()
+		l.tcpListener = nil
 		return err
 	}
 	l.udpListener = udpListener
 	return nil
 }
 
+// Close releases BOTH listeners. It used to return as soon as closing the UDP
+// listener failed, leaking the TCP listener: 127.0.0.1:1090 stayed bound inside
+// this process and every later /manager/start failed with "Only one usage of
+// each socket address" until lux_core was restarted. Idempotent.
 func (l *Listener) Close() error {
+	var errs []error
 	if l.udpListener != nil {
-		err := l.udpListener.Close()
-		if err != nil {
-			return err
+		if err := l.udpListener.Close(); err != nil && !isClosedListenerErr(err) {
+			errs = append(errs, fmt.Errorf("close udp listener: %w", err))
 		}
+		l.udpListener = nil
 	}
-
 	if l.tcpListener != nil {
-		err := l.tcpListener.Close()
-		if err != nil {
-			return err
+		if err := l.tcpListener.Close(); err != nil && !isClosedListenerErr(err) {
+			errs = append(errs, fmt.Errorf("close tcp listener: %w", err))
 		}
+		l.tcpListener = nil
 	}
+	return errors.Join(errs...)
+}
 
-	return nil
+func isClosedListenerErr(err error) bool {
+	return errors.Is(err, net.ErrClosed) ||
+		strings.Contains(err.Error(), "use of closed network connection")
 }
 
 func NewListener(httpAddr string, port int) Listener {
