@@ -38,6 +38,7 @@ import (
 	"github.com/igoogolx/itun2socks/internal/tunnel/statistic"
 	"github.com/igoogolx/itun2socks/pkg/clash/adapter"
 	"github.com/igoogolx/itun2socks/pkg/log"
+	"github.com/igoogolx/itun2socks/pkg/network_iface"
 )
 
 // ── State machine ────────────────────────────────────────────────────────────
@@ -112,6 +113,7 @@ type switchController struct {
 
 	// Stay-connected active health loop & anti-flapping hysteresis counters.
 	healthStopChan    chan struct{}
+	stayTickMu        sync.Mutex // serializes periodic and network-change stay-connected ticks
 	consecFailures    int
 	preferredConsecOK int
 	lastFailoverAt    time.Time
@@ -533,6 +535,15 @@ func (c *switchController) Trigger(reason string) {
 		c.mu.Unlock()
 		return
 	}
+	// With auto-switch OFF, runCycle only reports "staying put" and never moves
+	// off a dead proxy; Stay-Connected owns failover. On a network change run its
+	// health check right away (single-failure threshold) so a dead upstream after
+	// a VPN drop fails over in seconds instead of after two 30s periodic ticks.
+	// Deferred so it launches after every explicit unlock below, including when
+	// this trigger is coalesced into an already-running cycle.
+	if c.stayConnected && !c.enabled && isNetworkChangeReason(reason) {
+		defer c.launchFastStayConnectedCheck(reason)
+	}
 	if c.probing {
 		c.rerunPending = true
 		// Preserve "manual" precedence if either trigger was explicit.
@@ -571,6 +582,23 @@ func (c *switchController) Trigger(reason string) {
 	c.mu.Unlock()
 
 	go c.runCycleLoop(reason)
+}
+
+// launchFastStayConnectedCheck runs one stay-connected tick with a
+// single-failure threshold in the background. Caller must NOT hold c.mu.
+func (c *switchController) launchFastStayConnectedCheck(reason string) {
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Errorln("[net-switch] panic recovered in fast stay-connected check: %v", r)
+			}
+		}()
+		if !c.isManagerStarted() {
+			return
+		}
+		log.Infoln("[net-switch] stay-connected fast check after %s", reason)
+		c.runStayConnectedTickWithThreshold(1)
+	}()
 }
 
 func (c *switchController) runCycleLoop(initialReason string) {
@@ -932,6 +960,16 @@ func (c *switchController) runCycle(reason string) {
 					log.Infoln("[net-switch] current proxy %s still alive (%dms) — no change",
 						currentID, r.Latency.Milliseconds())
 					c.mu.Lock()
+					// Already failed over to a live backup (Stay-Connected or
+					// auto-switch): keep the failover state and its preferred-back
+					// ticker so traffic returns to the user's proxy once it
+					// recovers. Relabelling it "corporate" here would strand Lux on
+					// the backup forever.
+					if c.state == stateFailover && r.ProxyID != preferredID {
+						c.mu.Unlock()
+						c.transitionMu.Unlock()
+						return
+					}
 					c.state = stateCorporate
 					c.activeProxyID = r.ProxyID
 					c.activeProxyName = name
@@ -1926,6 +1964,31 @@ func findCandidateByID(candidates []ProxyCandidate, id string) (ProxyCandidate, 
 // runStayConnectedTick executes one active health check & failover decision.
 // Callable directly from unit tests for deterministic verification.
 func (c *switchController) runStayConnectedTick() {
+	c.runStayConnectedTickWithThreshold(failoverFailuresThreshold)
+}
+
+// isNetworkChangeReason reports whether a trigger reason means the network
+// path just changed (VPN up/down, Wi-Fi/Ethernet switch, wake/resume). On such
+// a change, a dead upstream proxy is almost certainly really dead, so
+// stay-connected fails over on the first failed probe instead of waiting for
+// failoverFailuresThreshold periodic ticks (~60s).
+func isNetworkChangeReason(reason string) bool {
+	switch reason {
+	case "connectivity-change", "upstream-change", "resume", "wake":
+		return true
+	}
+	return false
+}
+
+// runStayConnectedTickWithThreshold executes one stay-connected health check;
+// threshold is how many consecutive failed probes trigger failover.
+func (c *switchController) runStayConnectedTickWithThreshold(threshold int) {
+	if threshold < 1 {
+		threshold = 1
+	}
+	c.stayTickMu.Lock()
+	defer c.stayTickMu.Unlock()
+
 	c.mu.Lock()
 	if !c.stayConnected || c.state == stateCaptivePortal || c.state == stateDirect {
 		c.mu.Unlock()
@@ -2220,7 +2283,7 @@ func (c *switchController) runStayConnectedTick() {
 		c.consecFailures++
 		fails := c.consecFailures
 		c.mu.Unlock()
-		if fails < failoverFailuresThreshold {
+		if fails < threshold {
 			return
 		}
 		if tryFailoverToBackup(map[string]bool{activeID: true}, "backup proxy failed") {
@@ -2294,8 +2357,8 @@ func (c *switchController) runStayConnectedTick() {
 	c.consecFailures++
 	fails := c.consecFailures
 	c.mu.Unlock()
-	if fails < failoverFailuresThreshold {
-		log.Infoln("[net-switch] health check failed on %s (%d/%d): %v", preferredName, fails, failoverFailuresThreshold, res.Err)
+	if fails < threshold {
+		log.Infoln("[net-switch] health check failed on %s (%d/%d): %v", preferredName, fails, threshold, res.Err)
 		return
 	}
 
@@ -2318,7 +2381,31 @@ func netSwitchRouter() http.Handler {
 	r.Get("/config", netSwitchGetConfig)
 	r.Post("/config", netSwitchSetConfig)
 	r.Post("/manual-select", netSwitchManualSelect)
+	r.Get("/link", netSwitchLink)
 	return r
+}
+
+// physicalLinksFn is overridable in tests.
+var physicalLinksFn = network_iface.PhysicalLinks
+
+// netSwitchLink reports whether a real Wi-Fi/Ethernet link is up, independent
+// of VPNs and upstream proxies. The UI asks this before deciding "no network":
+// the OS reachability API can briefly report offline while a VPN tears down
+// even though the physical link never dropped.
+func netSwitchLink(w http.ResponseWriter, r *http.Request) {
+	links, err := physicalLinksFn()
+	if err != nil {
+		render.Status(r, http.StatusInternalServerError)
+		render.JSON(w, r, NewError(err.Error()))
+		return
+	}
+	if links == nil {
+		links = []network_iface.PhysicalLink{}
+	}
+	render.JSON(w, r, render.M{
+		"hasPhysicalLink": len(links) > 0,
+		"links":           links,
+	})
 }
 
 func netSwitchStatus(w http.ResponseWriter, r *http.Request) {
