@@ -3,13 +3,69 @@ package sysproxy
 import (
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 
 	"github.com/igoogolx/itun2socks/internal/constants"
+	"github.com/igoogolx/itun2socks/internal/oscompat"
+	"github.com/igoogolx/itun2socks/pkg/log"
 )
+
+// Overridable seams so the privilege-tolerance logic is testable without root
+// or a real networksetup. Production code uses runtime.GOOS and os.Geteuid.
+var (
+	currentGOOS   = func() string { return runtime.GOOS }
+	currentEUID   = os.Geteuid
+	recordAdaptFn = oscompat.RecordModeAdaptation
+)
+
+// shouldTolerateProxyFailure reports whether a networksetup proxy failure from
+// SetWebProxy/DisableWebProxy should be treated as a non-fatal warning rather
+// than a hard error, and returns a human-readable reason.
+//
+// On macOS 15+ a standard (non-root) user cannot run
+// networksetup -setwebproxy / -setsecurewebproxy / -setsocksfirewallproxy; it
+// fails with exit status 14 / EACCES / an auth error. In that case the local
+// proxy listener on 127.0.0.1 and the per-user launchctl env vars still work,
+// so the client stays usable and Start()/Close() must not fail.
+//
+// Behavior is preserved exactly when euid == 0 (root) or on non-darwin: any
+// failure there is returned to the caller as before.
+func shouldTolerateProxyFailure(goos string, euid int, err error) (bool, string) {
+	if err == nil {
+		return false, ""
+	}
+	if goos != "darwin" || euid == 0 {
+		return false, ""
+	}
+	return true, "networksetup requires admin privileges on macOS; running in local proxy + env-var mode on 127.0.0.1"
+}
+
+// isPermissionError reports whether err looks like a privilege / permission
+// failure from networksetup (exit status 14, EACCES/EPERM, or an auth error).
+// Retained for callers and tests that want the finer classification; the
+// non-root darwin path tolerates any networksetup failure regardless.
+func isPermissionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrPermission) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "exit status 14") ||
+		strings.Contains(msg, "permission denied") ||
+		strings.Contains(msg, "not permitted") ||
+		strings.Contains(msg, "eaccess") ||
+		strings.Contains(msg, "eacces") ||
+		strings.Contains(msg, "authoriz") ||
+		strings.Contains(msg, "authentic")
+}
 
 // extraBypass holds OS-proxy exception entries derived from the user's DIRECT
 // rules. Set() stores them here and the per-OS SetWebProxy reads them when
@@ -49,7 +105,14 @@ func Set(addr string, activeInterface string) error {
 	services := getAllNetworkServices()
 	if len(services) == 0 {
 		if err := SetWebProxy(host, port, activeInterface); err != nil {
-			return err
+			// On non-root macOS, networksetup fails (e.g. exit status 14) but
+			// the local proxy + env vars still work, so don't fail Set().
+			if tolerate, reason := shouldTolerateProxyFailure(currentGOOS(), currentEUID(), err); tolerate {
+				log.Warnln("[sysproxy] %s (set failed: %v)", reason, err)
+				recordAdaptFn("system", reason)
+			} else {
+				return err
+			}
 		}
 	} else {
 		for _, svc := range services {
@@ -71,7 +134,17 @@ func Clear(activeInterface string) error {
 	// Clear the proxy on ALL active network services (mirror of Set).
 	services := getAllNetworkServices()
 	if len(services) == 0 {
-		return DisableWebProxy(activeInterface)
+		if err := DisableWebProxy(activeInterface); err != nil {
+			// On non-root macOS, treat a networksetup permission failure as a
+			// non-fatal warning so Close()/Stop() still succeeds cleanly after
+			// the per-user env vars have already been cleared above.
+			if tolerate, reason := shouldTolerateProxyFailure(currentGOOS(), currentEUID(), err); tolerate {
+				log.Warnln("[sysproxy] %s (clear failed: %v)", reason, err)
+				return nil
+			}
+			return err
+		}
+		return nil
 	}
 	for _, svc := range services {
 		_ = DisableWebProxy(svc)
