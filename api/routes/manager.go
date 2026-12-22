@@ -93,6 +93,12 @@ func AutoStartOnBoot() {
 	if !rawConfig.Setting.AutoConnect {
 		return
 	}
+	// On shared computers, suppress auto-start so traffic never leaks under the
+	// previous user's saved password. The UI must prompt for credentials first.
+	if configuration.ShouldSuppressAutoStartForCredsPrompt(rawConfig.Setting.PromptCredsOnLogin) {
+		log.Infoln("[boot] skipping auto-start: promptCredsOnLogin=%s — waiting for UI sign-in", rawConfig.Setting.PromptCredsOnLogin)
+		return
+	}
 	compat := oscompat.Current()
 	if rawConfig.Setting.Mode != "system" && !IsElevated && !(compat.IsLegacy && compat.GOOS == "windows") {
 		log.Infoln("[auto-start] skipping in-process auto-start: mode=%s requires elevation", rawConfig.Setting.Mode)

@@ -16,6 +16,7 @@ import (
 	"golang.org/x/sys/windows/registry"
 	"golang.org/x/sys/windows/svc"
 
+	"github.com/igoogolx/itun2socks/internal/configuration"
 	"github.com/igoogolx/itun2socks/internal/constants"
 )
 
@@ -167,14 +168,22 @@ func tryPreStartOnLogon(sup *coreServiceSupervisor, bootPath string, controlPort
 	cfgBytes = bytes.TrimPrefix(cfgBytes, []byte{0xEF, 0xBB, 0xBF})
 	var cfg struct {
 		Setting struct {
-			AutoLaunch  bool `json:"autoLaunch"`
-			AutoConnect bool `json:"autoConnect"`
+			AutoLaunch         bool   `json:"autoLaunch"`
+			AutoConnect        bool   `json:"autoConnect"`
+			PromptCredsOnLogin string `json:"promptCredsOnLogin"`
 		} `json:"setting"`
 	}
 	if err := json.Unmarshal(cfgBytes, &cfg); err != nil {
 		return
 	}
 	if !cfg.Setting.AutoLaunch || !cfg.Setting.AutoConnect {
+		return
+	}
+	// Shared-computer guard: never pre-start the worker (which would run with
+	// -auto_start and start the tunnel under the previous user's saved password)
+	// when the UI must prompt for credentials on login. AutoStartOnBoot also
+	// enforces this, but suppressing here avoids launching the worker at all.
+	if configuration.ShouldSuppressAutoStartForCredsPrompt(cfg.Setting.PromptCredsOnLogin) {
 		return
 	}
 

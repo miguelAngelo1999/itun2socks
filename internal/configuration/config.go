@@ -1,5 +1,7 @@
 package configuration
 
+import "strings"
+
 type Config struct {
 	Proxy         []map[string]any  `json:"proxy"`
 	Subscriptions []SubscriptionCfg `json:"subscriptions,omitempty"`
@@ -139,6 +141,11 @@ type SettingCfg struct {
 	Theme             string `json:"theme,omitempty"`
 	AutoConnect       bool   `json:"autoConnect,omitempty"`
 	AutoLaunch        bool   `json:"autoLaunch,omitempty"`
+	// PromptCredsOnLogin gates auto-start on shared computers so traffic never
+	// leaks under the previous user's saved password at boot/login. When set to
+	// "login" or "always", auto-start is suppressed and the UI must prompt for
+	// credentials before any tunnel starts.
+	PromptCredsOnLogin string `json:"promptCredsOnLogin,omitempty"`
 	SensitiveInfoMode bool   `json:"sensitiveInfoMode,omitempty"`
 
 	PacUrl          string   `json:"pacUrl,omitempty"`
@@ -196,6 +203,20 @@ func (s SettingCfg) EffectiveSendAppIdentity() bool {
 		return true
 	}
 	return *s.SendAppIdentity
+}
+
+// ShouldSuppressAutoStartForCredsPrompt reports whether auto-start must be
+// suppressed so the UI can prompt for credentials first. It returns true iff
+// mode (case- and whitespace-insensitive) is "login" or "always". On shared
+// computers this prevents traffic from leaking under the previous user's saved
+// password at boot/login.
+func ShouldSuppressAutoStartForCredsPrompt(mode string) bool {
+	switch strings.TrimSpace(strings.ToLower(mode)) {
+	case "login", "always":
+		return true
+	default:
+		return false
+	}
 }
 
 type DnsServer struct {
