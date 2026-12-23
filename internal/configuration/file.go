@@ -1,8 +1,12 @@
 ﻿package configuration
 
 import (
+	"bytes"
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +17,7 @@ import (
 
 	"github.com/igoogolx/itun2socks/internal/blackbox"
 	"github.com/igoogolx/itun2socks/internal/oscompat"
+	"github.com/igoogolx/itun2socks/internal/policy"
 	"github.com/igoogolx/itun2socks/pkg/log"
 	"go.uber.org/atomic"
 )
@@ -104,12 +109,22 @@ func GetConfigFilePath() (string, error) {
 func readFile() (*Config, error) {
 	createdDefault := false
 	if !fileExists(configFilePath.Load()) {
-		err := write(defaultConfigContent)
-		if err != nil {
-			return nil, err
+		if seedData, seedHash, ok := loadSanitizedSeedConfig(); ok {
+			if err := write(seedData); err != nil {
+				return nil, err
+			}
+			if err := writeSeedAppliedHash(seedHash); err != nil {
+				log.Warnln(log.FormatLog(log.ConfigurationPrefix, "failed to record seed_applied.sha256: %v"), err)
+			}
+			log.Infoln("%s", log.FormatLog(log.ConfigurationPrefix, "seeded config.json from seed_config.json"))
+		} else {
+			err := write(defaultConfigContent)
+			if err != nil {
+				return nil, err
+			}
+			createdDefault = true
+			log.Infoln("%s", log.FormatLog(log.ConfigurationPrefix, "created the default config file"))
 		}
-		createdDefault = true
-		log.Infoln("%s", log.FormatLog(log.ConfigurationPrefix, "created the default config file"))
 	}
 	c := &Config{}
 	data, err := os.ReadFile(configFilePath.Load())
@@ -329,6 +344,219 @@ func write(data []byte) error {
 	if err != nil {
 		return fmt.Errorf("fail to write file:%v, err:%v", configFilePath.Load(), err)
 	}
+	policy.ChownToSudoUser(configFilePath.Load())
+	return nil
+}
+
+const seedAppliedHashFileName = "seed_applied.sha256"
+
+func seedAppliedHashPath() string {
+	cfgPath := configFilePath.Load()
+	if cfgPath == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(cfgPath), seedAppliedHashFileName)
+}
+
+func readSeedAppliedHash() string {
+	p := seedAppliedHashPath()
+	if p == "" {
+		return ""
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+func writeSeedAppliedHash(hash string) error {
+	p := seedAppliedHashPath()
+	if p == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(p, []byte(hash+"\n"), 0644); err != nil {
+		return err
+	}
+	policy.ChownToSudoUser(p)
+	return nil
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func loadSanitizedSeedConfig() ([]byte, string, bool) {
+	pol, managed, _ := policy.Load()
+	if !managed {
+		return nil, "", false
+	}
+	seedPath := policy.SeedConfigPath()
+	raw, err := os.ReadFile(seedPath)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Warnln(log.FormatLog(log.ConfigurationPrefix, "failed to read seed_config.json (%s): %v"), seedPath, err)
+		}
+		return nil, "", false
+	}
+	hash := sha256Hex(raw)
+	trimmed := bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+
+	var seed Config
+	if err := json.Unmarshal(trimmed, &seed); err != nil {
+		log.Warnln(log.FormatLog(log.ConfigurationPrefix, "malformed seed_config.json (%s): %v"), seedPath, err)
+		return nil, "", false
+	}
+
+	// Defense in depth: always strip http/socks5 username and password fields.
+	seed.Proxy = StripProxyCredentials(seed.Proxy, true)
+	// Encrypt any remaining non-http/socks5 passwords before persisting.
+	for i, p := range seed.Proxy {
+		seed.Proxy[i] = encryptProxyPasswords(p)
+	}
+
+	if pol.DefaultMode != "" {
+		seed.Setting.Mode = pol.DefaultMode
+	}
+
+	buf, err := json.MarshalIndent(seed, "", " ")
+	if err != nil {
+		log.Warnln(log.FormatLog(log.ConfigurationPrefix, "failed to marshal seeded config: %v"), err)
+		return nil, "", false
+	}
+	return buf, hash, true
+}
+
+// SyncSeedIfUpdated re-syncs a restricted user's config.json from the
+// machine-wide seed_config.json whenever the seed file's SHA-256 differs from
+// <homeDir>/seed_applied.sha256.
+//
+// When effective promptCredsOnLogin is "off", existing http/socks5 username
+// and password fields are preserved for matching proxy IDs. Otherwise they are
+// stripped.
+func SyncSeedIfUpdated(restricted bool) error {
+	if !restricted {
+		return nil
+	}
+	cfgPath := configFilePath.Load()
+	if cfgPath == "" {
+		return nil
+	}
+	seedPath := policy.SeedConfigPath()
+	rawSeed, err := os.ReadFile(seedPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read seed_config.json: %w", err)
+	}
+	newHash := sha256Hex(rawSeed)
+	if readSeedAppliedHash() == newHash {
+		return nil
+	}
+
+	mux.Lock()
+	defer mux.Unlock()
+
+	trimmedSeed := bytes.TrimPrefix(rawSeed, []byte{0xEF, 0xBB, 0xBF})
+	var seed Config
+	if err := json.Unmarshal(trimmedSeed, &seed); err != nil {
+		return fmt.Errorf("parse seed_config.json: %w", err)
+	}
+
+	// If config.json doesn't exist yet, readFile() will seed it cleanly on first Read().
+	if !fileExists(cfgPath) {
+		return nil
+	}
+	rawCurrent, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return fmt.Errorf("read current config.json: %w", err)
+	}
+	var current Config
+	if err := json.Unmarshal(bytes.TrimPrefix(rawCurrent, []byte{0xEF, 0xBB, 0xBF}), &current); err != nil {
+		current = Config{}
+	}
+
+	pol, managed, _ := policy.Load()
+	effectivePrompt := policy.EffectivePromptCredsOnLogin(current.Setting.PromptCredsOnLogin)
+	preserveCreds := effectivePrompt == "off"
+
+	// Index existing http/socks5 creds by proxy ID (decrypted only if preserving).
+	existingCreds := map[string]map[string]any{}
+	if preserveCreds {
+		for _, p := range current.Proxy {
+			if p == nil || !isHttpOrSocks5Proxy(p) {
+				continue
+			}
+			id, _ := p["id"].(string)
+			if id == "" {
+				continue
+			}
+			dec := decryptProxyPasswords(p)
+			creds := map[string]any{}
+			if u, ok := dec["username"].(string); ok && u != "" {
+				creds["username"] = u
+			}
+			for _, field := range passwordFields {
+				if val, ok := dec[field].(string); ok && val != "" {
+					creds[field] = val
+				}
+			}
+			if len(creds) > 0 {
+				existingCreds[id] = creds
+			}
+		}
+	}
+
+	// Always start from stripped seed proxies.
+	syncedProxies := StripProxyCredentials(seed.Proxy, true)
+	validIDs := map[string]bool{}
+	for i, p := range syncedProxies {
+		if p == nil {
+			continue
+		}
+		id, _ := p["id"].(string)
+		if id != "" {
+			validIDs[id] = true
+		}
+		if preserveCreds && id != "" && isHttpOrSocks5Proxy(p) {
+			if creds, ok := existingCreds[id]; ok {
+				for k, v := range creds {
+					p[k] = v
+				}
+			}
+		}
+		syncedProxies[i] = encryptProxyPasswords(p)
+	}
+
+	current.Proxy = syncedProxies
+	current.Rules = seed.Rules
+	current.CustomizedRules = seed.CustomizedRules
+	current.RuleGroups = seed.RuleGroups
+	current.NextRuleId = seed.NextRuleId
+	current.NextGroupId = seed.NextGroupId
+	current.SelectedRuleset = seed.SelectedRuleset
+	current.QuarantinedRules = seed.QuarantinedRules
+	current.Selected.Rule = seed.Selected.Rule
+	current.Setting = seed.Setting
+	if managed && pol.DefaultMode != "" {
+		current.Setting.Mode = pol.DefaultMode
+	}
+	if current.Selected.Proxy == "" || !validIDs[current.Selected.Proxy] {
+		current.Selected.Proxy = seed.Selected.Proxy
+	}
+
+	if err := writeFile(current); err != nil {
+		return fmt.Errorf("write synced config.json: %w", err)
+	}
+	if err := writeSeedAppliedHash(newHash); err != nil {
+		return fmt.Errorf("write seed_applied.sha256: %w", err)
+	}
+	log.Infoln(log.FormatLog(log.ConfigurationPrefix, "re-synced config.json from updated seed_config.json (sha256=%s)"), newHash[:12])
 	return nil
 }
 

@@ -105,6 +105,7 @@ func Start(addr string, secret string) error {
 		r.Mount("/runtime-detail", runtimeDetailRouter())
 		r.Mount("/manager", managerRouter())
 		r.Mount("/is-admin", isAdminRouter())
+		r.Mount("/policy", policyRouter())
 		r.Mount("/heartbeat", heartbeatRouter())
 		r.Mount("/blackbox", blackboxRouter())
 		r.Mount("/dns", dnsRouter())
@@ -131,6 +132,9 @@ func FileServer(router *chi.Mux) {
 	staticFs := http.FileServer(http.FS(fSys))
 
 	router.Get("/*", func(w http.ResponseWriter, r *http.Request) {
+		if rejectIfRestricted(w, r) {
+			return
+		}
 		if _, err := fSys.Open(r.RequestURI); os.IsNotExist(err) {
 			http.StripPrefix(r.RequestURI, staticFs).ServeHTTP(w, r)
 		} else {

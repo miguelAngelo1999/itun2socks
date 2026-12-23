@@ -19,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/igoogolx/itun2socks/internal/policy"
 )
 
 const (
@@ -180,12 +182,15 @@ func (cm *CertManager) RegenerateCA() error {
 		if err := os.MkdirAll(cm.dir, 0755); err != nil {
 			return fmt.Errorf("creating CA dir: %w", err)
 		}
+		policy.ChownToSudoUser(cm.dir)
 		if err := os.WriteFile(cm.CertPath(), certPEM, 0644); err != nil {
 			return fmt.Errorf("writing CA cert: %w", err)
 		}
+		policy.ChownToSudoUser(cm.CertPath())
 		if err := os.WriteFile(cm.KeyPath(), keyPEM, 0600); err != nil {
 			return fmt.Errorf("writing CA key: %w", err)
 		}
+		policy.ChownToSudoUser(cm.KeyPath())
 	}
 
 	cm.mu.Lock()

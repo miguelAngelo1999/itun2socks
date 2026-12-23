@@ -27,6 +27,8 @@ const (
 	defaultServiceControlPort = 41957
 	serviceMetadataFileName   = "service.json"
 	serviceBootFileName       = "boot.json"
+	serviceControlSecretEnv   = "LUX_SERVICE_CONTROL_SECRET"
+	serviceControlHeader      = "X-Lux-Service-Control"
 )
 
 var (
@@ -142,12 +144,13 @@ func generateRandomTokenHex(numBytes int) (string, error) {
 }
 
 type managedWorker struct {
-	cmd     *exec.Cmd
-	port    int
-	secret  string
-	homeDir string
-	userSID string
-	done    chan struct{}
+	cmd           *exec.Cmd
+	port          int
+	secret        string
+	controlSecret string
+	homeDir       string
+	userSID       string
+	done          chan struct{}
 }
 
 // coreServiceSupervisor supervises a single elevated lux_core worker process
@@ -334,22 +337,40 @@ func (s *coreServiceSupervisor) startWorker(req startCoreRequest) (int, int, err
 		args = append(args, "-auto_start")
 	}
 
+	controlSecret, err := generateRandomTokenHex(32)
+	if err != nil {
+		return 0, 0, fmt.Errorf("generate control secret: %w", err)
+	}
+
 	cmd := exec.Command(s.workerBinaryPath, args...)
 	cmd.Dir = filepath.Dir(s.workerBinaryPath)
 	if s.configureCmd != nil {
 		s.configureCmd(cmd)
 	}
+	baseEnv := cmd.Env
+	if baseEnv == nil {
+		baseEnv = os.Environ()
+	}
+	env := make([]string, 0, len(baseEnv)+1)
+	for _, kv := range baseEnv {
+		if !strings.HasPrefix(strings.ToUpper(kv), serviceControlSecretEnv+"=") {
+			env = append(env, kv)
+		}
+	}
+	env = append(env, serviceControlSecretEnv+"="+controlSecret)
+	cmd.Env = env
 	if err := cmd.Start(); err != nil {
 		return 0, 0, fmt.Errorf("start worker: %w", err)
 	}
 
 	w := &managedWorker{
-		cmd:     cmd,
-		port:    req.Port,
-		secret:  req.Secret,
-		homeDir: cleanHome,
-		userSID: req.UserSID,
-		done:    make(chan struct{}),
+		cmd:           cmd,
+		port:          req.Port,
+		secret:        req.Secret,
+		controlSecret: controlSecret,
+		homeDir:       cleanHome,
+		userSID:       req.UserSID,
+		done:          make(chan struct{}),
 	}
 	s.worker = w
 
@@ -359,6 +380,15 @@ func (s *coreServiceSupervisor) startWorker(req startCoreRequest) (int, int, err
 	}(w)
 
 	return cmd.Process.Pid, req.Port, nil
+}
+
+func (s *coreServiceSupervisor) activeWorkerInfo() (homeDir, userSID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if running, _, _, hd, sid := s.workerStatusLocked(); running {
+		return hd, sid
+	}
+	return "", ""
 }
 
 func (s *coreServiceSupervisor) stopWorker() {
@@ -386,6 +416,9 @@ func (s *coreServiceSupervisor) stopWorkerLocked() {
 		req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/manager/exit", w.port), nil)
 		if err == nil {
 			req.Header.Set("Authorization", "Bearer "+w.secret)
+			if w.controlSecret != "" {
+				req.Header.Set(serviceControlHeader, w.controlSecret)
+			}
 			resp, err := client.Do(req)
 			if err == nil {
 				_ = resp.Body.Close()

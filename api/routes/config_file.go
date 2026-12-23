@@ -37,6 +37,9 @@ func configRouter() http.Handler {
 // exportConfig returns the raw on-disk config.json (pretty-printed, passwords
 // encrypted exactly as stored). Suitable for backup / manual edit.
 func exportConfig(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	path, err := configuration.GetConfigFilePath()
 	if err != nil || path == "" {
 		render.Status(r, http.StatusInternalServerError)
@@ -58,6 +61,9 @@ func exportConfig(w http.ResponseWriter, r *http.Request) {
 // importConfig replaces config.json with the posted body. The body MUST be a
 // valid Config JSON. On success the running stack is reloaded.
 func importConfig(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 10*1024*1024)) // 10MB cap
 	if err != nil {
 		render.Status(r, http.StatusBadRequest)

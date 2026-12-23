@@ -1,6 +1,7 @@
 package routes
 
 import (
+	"crypto/subtle"
 	"net/http"
 	"os"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/igoogolx/itun2socks/internal/configuration"
 	"github.com/igoogolx/itun2socks/internal/manager"
 	"github.com/igoogolx/itun2socks/internal/oscompat"
+	"github.com/igoogolx/itun2socks/internal/policy"
 	"github.com/igoogolx/itun2socks/pkg/log"
 )
 
@@ -135,10 +137,55 @@ func AutoStartOnBoot() {
 	}
 }
 
-func exit(_ http.ResponseWriter, _ *http.Request) {
-	err := manager.Close()
+const (
+	serviceControlSecretEnv = "LUX_SERVICE_CONTROL_SECRET"
+	serviceControlHeader    = "X-Lux-Service-Control"
+)
+
+var (
+	closeManagerOnExitFn = manager.Close
+	exitProcessFn        = os.Exit
+)
+
+func isServiceControlAuthorized(r *http.Request) bool {
+	expected := os.Getenv(serviceControlSecretEnv)
+	if expected == "" {
+		return false
+	}
+	given := r.Header.Get(serviceControlHeader)
+	if given == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(given), []byte(expected)) == 1
+}
+
+func clearCredentialsBeforeExit() {
+	st := policy.CurrentStatus()
+	var userPromptMode string
+	if cfg, err := configuration.Read(); err == nil {
+		userPromptMode = cfg.Setting.PromptCredsOnLogin
+	}
+	effectivePrompt := policy.EffectivePromptCredsOnLogin(userPromptMode)
+	if st.Policy.ClearCredsOnLogoff || effectivePrompt == "always" {
+		clearUser := effectivePrompt != "" && effectivePrompt != "off"
+		if n, err := configuration.ClearHttpSocksCredentials(clearUser); err != nil {
+			log.Warnln("[exit] failed to clear http/socks5 credentials: %v", err)
+		} else if n > 0 {
+			log.Infoln("[exit] cleared http/socks5 credentials on %d proxies (clearUsername=%v)", n, clearUser)
+		}
+	}
+}
+
+func exit(w http.ResponseWriter, r *http.Request) {
+	if st := policy.CurrentStatus(); st.IsRestricted && st.Policy.LockQuit && !isServiceControlAuthorized(r) {
+		render.Status(r, http.StatusForbidden)
+		render.JSON(w, r, render.M{"error": "restricted by administrator policy"})
+		return
+	}
+	clearCredentialsBeforeExit()
+	err := closeManagerOnExitFn()
 	if err != nil {
 		log.Warnln(log.FormatLog(log.HubPrefix, "fail to close the manger on exit, err:%v"), err)
 	}
-	os.Exit(0)
+	exitProcessFn(0)
 }

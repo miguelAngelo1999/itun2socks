@@ -100,6 +100,9 @@ func getRules(w http.ResponseWriter, r *http.Request) {
 // ── Legacy string endpoints ─────────────────────────────────────────────────
 
 func addCustomizedRules(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	var req map[string][]string
 	if err := render.DecodeJSON(r.Body, &req); err != nil {
 		render.Status(r, http.StatusBadRequest)
@@ -123,6 +126,9 @@ func addCustomizedRules(w http.ResponseWriter, r *http.Request) {
 }
 
 func deleteCustomizedRules(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	var req map[string][]string
 	if err := render.DecodeJSON(r.Body, &req); err != nil {
 		render.Status(r, http.StatusBadRequest)
@@ -146,6 +152,9 @@ func deleteCustomizedRules(w http.ResponseWriter, r *http.Request) {
 }
 
 func editCustomizedRule(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	var req map[string]string
 	if err := render.DecodeJSON(r.Body, &req); err != nil {
 		render.Status(r, http.StatusBadRequest)
@@ -169,6 +178,9 @@ func editCustomizedRule(w http.ResponseWriter, r *http.Request) {
 }
 
 func reorderCustomizedRules(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	var req struct {
 		Rules []string `json:"rules"`
 	}
@@ -189,6 +201,9 @@ func reorderCustomizedRules(w http.ResponseWriter, r *http.Request) {
 }
 
 func toggleCustomizedRule(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	var req struct {
 		Rule string `json:"rule"`
 	}
@@ -275,6 +290,9 @@ func (p ruleItemPayload) toItem() configuration.RuleItem {
 }
 
 func createRuleItem(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	var p ruleItemPayload
 	if err := render.DecodeJSON(r.Body, &p); err != nil {
 		render.Status(r, http.StatusBadRequest)
@@ -295,6 +313,9 @@ func createRuleItem(w http.ResponseWriter, r *http.Request) {
 }
 
 func updateRuleItem(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	id := chi.URLParam(r, "id")
 	var p ruleItemPayload
 	if err := render.DecodeJSON(r.Body, &p); err != nil {
@@ -314,6 +335,9 @@ func updateRuleItem(w http.ResponseWriter, r *http.Request) {
 }
 
 func deleteRuleItem(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	id := chi.URLParam(r, "id")
 	if err := configuration.DeleteRule([]string{id}); err != nil {
 		respondRuleErr(w, r, err)
@@ -327,6 +351,9 @@ func deleteRuleItem(w http.ResponseWriter, r *http.Request) {
 }
 
 func toggleRuleItem(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	id := chi.URLParam(r, "id")
 	if err := configuration.ToggleRule(id); err != nil {
 		respondRuleErr(w, r, err)
@@ -340,6 +367,9 @@ func toggleRuleItem(w http.ResponseWriter, r *http.Request) {
 }
 
 func moveRuleItem(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	id := chi.URLParam(r, "id")
 	var req struct {
 		GroupId string `json:"groupId"`
@@ -361,6 +391,9 @@ func moveRuleItem(w http.ResponseWriter, r *http.Request) {
 }
 
 func reorderRuleItems(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	var req struct {
 		GroupId string   `json:"groupId"`
 		Ids     []string `json:"ids"`
@@ -393,6 +426,9 @@ func listRuleGroups(w http.ResponseWriter, r *http.Request) {
 }
 
 func createRuleGroup(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	var req struct {
 		Name string `json:"name"`
 	}
@@ -411,6 +447,9 @@ func createRuleGroup(w http.ResponseWriter, r *http.Request) {
 }
 
 func patchRuleGroup(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	id := chi.URLParam(r, "id")
 	var req struct {
 		Name   *string `json:"name"`
@@ -441,6 +480,9 @@ func patchRuleGroup(w http.ResponseWriter, r *http.Request) {
 }
 
 func deleteRuleGroup(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	id := chi.URLParam(r, "id")
 	if err := configuration.DeleteGroup(id); err != nil {
 		respondRuleErr(w, r, err)
@@ -454,6 +496,9 @@ func deleteRuleGroup(w http.ResponseWriter, r *http.Request) {
 }
 
 func reorderRuleGroups(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	var req struct {
 		Ids []string `json:"ids"`
 	}

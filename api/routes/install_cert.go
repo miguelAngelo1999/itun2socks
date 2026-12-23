@@ -23,6 +23,9 @@ import (
 // POST /proxies/install-cert
 // Body: {"pem": "-----BEGIN CERTIFICATE-----\n..."} or {"host": "10.8.0.1"}
 func installCert(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	var req struct {
 		PEM  string `json:"pem"`
 		Host string `json:"host"`

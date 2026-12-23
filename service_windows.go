@@ -6,11 +6,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
@@ -18,12 +21,25 @@ import (
 
 	"github.com/igoogolx/itun2socks/internal/configuration"
 	"github.com/igoogolx/itun2socks/internal/constants"
+	"github.com/igoogolx/itun2socks/internal/policy"
+	"github.com/igoogolx/itun2socks/pkg/log"
 )
 
 const (
 	luxWindowsServiceName = "LuxCoreService"
 	luxServiceMetaDir     = `C:\ProgramData\LuxService`
+	luxServicePrivateSub  = "private"
 )
+
+var (
+	modkernel32                       = windows.NewLazySystemDLL("kernel32.dll")
+	procWTSGetActiveConsoleSessionId  = modkernel32.NewProc("WTSGetActiveConsoleSessionId")
+)
+
+type wtsSessionNotification struct {
+	cbSize    uint32
+	sessionID uint32
+}
 
 type luxWindowsService struct {
 	cancel context.CancelFunc
@@ -67,9 +83,19 @@ func (s *luxWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, chan
 		_ = ln.Close()
 		return false, 4
 	}
-	bootPath := filepath.Join(luxServiceMetaDir, serviceBootFileName)
+	privateDir := filepath.Join(luxServiceMetaDir, luxServicePrivateSub)
+	bootPath := filepath.Join(privateDir, serviceBootFileName)
+	legacyBootPath := filepath.Join(luxServiceMetaDir, serviceBootFileName)
+	if err := ensurePrivateServiceDir(privateDir); err != nil {
+		log.Warnln("[service] failed to secure private directory %s: %v (skipping legacy boot.json migration)", privateDir, err)
+	} else {
+		migrateAndRemoveLegacyBootConfig(legacyBootPath, bootPath, port)
+	}
+
 	sup.onWorkerStarted = func(req startCoreRequest) {
-		_ = writeBootConfigAtomic(bootPath, req)
+		if err := writeBootConfigAtomic(bootPath, req); err != nil {
+			log.Warnln("[service] failed to write boot config %s: %v", bootPath, err)
+		}
 	}
 	s.sup = sup
 
@@ -90,8 +116,8 @@ func (s *luxWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, chan
 
 	// If AutoLogon / fast logon completed while LuxCoreService was still in
 	// StartPending, WTS_SESSION_LOGON was already missed. Check once right now
-	// (tryPreStartOnLogon verifies the user's HKEY_USERS\<SID> hive is mounted).
-	go tryPreStartOnLogon(sup, bootPath, port)
+	// against the active console session's actual user SID.
+	go tryPreStartOnLogon(sup, bootPath, port, activeConsoleSessionID())
 
 	for c := range r {
 		switch c.Cmd {
@@ -100,9 +126,23 @@ func (s *luxWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, chan
 		case svc.SessionChange:
 			switch c.EventType {
 			case windows.WTS_SESSION_LOGON:
-				go tryPreStartOnLogon(sup, bootPath, port)
+				sessionID := extractSessionID(c.EventData)
+				go tryPreStartOnLogon(sup, bootPath, port, sessionID)
 			case windows.WTS_SESSION_LOGOFF:
-				go sup.stopWorker()
+				// Capture active worker homeDir & userSID BEFORE stopping it.
+				// Under Fast User Switching, ignore logoffs from a different user
+				// so we never kill another user's active tunnel or wipe their creds.
+				sessionID := extractSessionID(c.EventData)
+				workerHomeDir, workerUserSID := sup.activeWorkerInfo()
+				logoffSID := sessionUserSID(sessionID)
+				if logoffSID != "" && workerUserSID != "" && !strings.EqualFold(logoffSID, workerUserSID) {
+					log.Infoln("[service] ignoring WTS_SESSION_LOGOFF for session %d (sid=%s != worker sid=%s)", sessionID, logoffSID, workerUserSID)
+					continue
+				}
+				go func(hd string) {
+					sup.stopWorker()
+					wipeCredsOnLogoff(hd)
+				}(workerHomeDir)
 			}
 		case svc.Stop, svc.Shutdown:
 			changes <- svc.Status{State: svc.StopPending}
@@ -115,8 +155,50 @@ func (s *luxWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, chan
 	return false, 0
 }
 
+func ensurePrivateServiceDir(dir string) error {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	// Reset inheritance and restrict strictly to SYSTEM (S-1-5-18) and
+	// Administrators (S-1-5-32-544), explicitly removing Users (S-1-5-32-545).
+	cmd := exec.Command("icacls", dir,
+		"/inheritance:r",
+		"/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F",
+		"/remove:g", "*S-1-5-32-545",
+	)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: 0x08000000, // CREATE_NO_WINDOW
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("icacls %s failed: %v (%s)", dir, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func migrateAndRemoveLegacyBootConfig(legacyPath, privatePath string, controlPort int) {
+	if _, err := os.Stat(legacyPath); err != nil {
+		return
+	}
+	if _, err := os.Stat(privatePath); os.IsNotExist(err) {
+		raw, rerr := os.ReadFile(legacyPath)
+		if rerr != nil {
+			log.Warnln("[service] failed to read legacy boot config %s: %v", legacyPath, rerr)
+			return
+		}
+		var req startCoreRequest
+		if json.Unmarshal(bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF}), &req) == nil && validateStartCoreRequest(req, controlPort) == nil {
+			if werr := writeBootConfigAtomic(privatePath, req); werr != nil {
+				log.Warnln("[service] failed to migrate legacy boot config to %s: %v", privatePath, werr)
+				return
+			}
+		}
+	}
+	_ = os.Remove(legacyPath)
+}
+
 func writeBootConfigAtomic(path string, req startCoreRequest) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+	if err := ensurePrivateServiceDir(filepath.Dir(path)); err != nil {
 		return err
 	}
 	payload := startCoreRequest{
@@ -136,7 +218,51 @@ func writeBootConfigAtomic(path string, req startCoreRequest) error {
 	return os.Rename(tmp, path)
 }
 
-func tryPreStartOnLogon(sup *coreServiceSupervisor, bootPath string, controlPort int) {
+func extractSessionID(eventData uintptr) uint32 {
+	if eventData == 0 {
+		return 0xFFFFFFFF
+	}
+	notif := (*wtsSessionNotification)(unsafe.Pointer(eventData))
+	return notif.sessionID
+}
+
+func activeConsoleSessionID() uint32 {
+	r1, _, _ := procWTSGetActiveConsoleSessionId.Call()
+	return uint32(r1)
+}
+
+func sessionUserSID(sessionID uint32) string {
+	if sessionID == 0xFFFFFFFF {
+		return ""
+	}
+	var tok windows.Token
+	if err := windows.WTSQueryUserToken(sessionID, &tok); err != nil {
+		return ""
+	}
+	defer tok.Close()
+	tu, err := tok.GetTokenUser()
+	if err != nil || tu == nil || tu.User.Sid == nil {
+		return ""
+	}
+	return tu.User.Sid.String()
+}
+
+func wipeCredsOnLogoff(homeDir string) {
+	if homeDir == "" {
+		return
+	}
+	pol, managed, _ := policy.Load()
+	if !managed {
+		return
+	}
+	if pol.ClearCredsOnLogoff || (pol.PromptCredsOnLogin != "" && pol.PromptCredsOnLogin != "off") {
+		clearUser := pol.PromptCredsOnLogin != "off" && pol.PromptCredsOnLogin != ""
+		cfgPath := filepath.Join(homeDir, "config.json")
+		_, _ = configuration.ClearHttpSocksCredentialsAtPath(cfgPath, clearUser)
+	}
+}
+
+func tryPreStartOnLogon(sup *coreServiceSupervisor, bootPath string, controlPort int, sessionID uint32) {
 	raw, err := os.ReadFile(bootPath)
 	if err != nil {
 		return
@@ -151,6 +277,12 @@ func tryPreStartOnLogon(sup *coreServiceSupervisor, bootPath string, controlPort
 	// Require a mounted user hive so WinINET/HKCU proxy writes never fall back
 	// to HKEY_USERS\.DEFAULT.
 	if req.UserSID == "" {
+		return
+	}
+	// Verify the logging-on session's actual user SID matches boot.json so we
+	// never pre-start another user's worker under Fast User Switching.
+	sessionSID := sessionUserSID(sessionID)
+	if sessionSID == "" || !strings.EqualFold(sessionSID, req.UserSID) {
 		return
 	}
 	if k, err := registry.OpenKey(registry.USERS, req.UserSID, registry.QUERY_VALUE); err != nil {

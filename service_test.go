@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -127,5 +128,40 @@ func TestCoreServiceSupervisorAuthAndHealth(t *testing.T) {
 	_ = resp4.Body.Close()
 	if resp4.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on /stop-core, got %d", resp4.StatusCode)
+	}
+}
+
+func TestStopWorkerSendsInternalControlHeader(t *testing.T) {
+	var gotAuth, gotCtrl string
+	done := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/manager/exit" {
+			gotAuth = r.Header.Get("Authorization")
+			gotCtrl = r.Header.Get(serviceControlHeader)
+			w.WriteHeader(http.StatusOK)
+			close(done)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
+	sup := &coreServiceSupervisor{
+		worker: &managedWorker{
+			port:          port,
+			secret:        "gui-secret-1234",
+			controlSecret: "internal-ctrl-secret-5678",
+			done:          done,
+		},
+	}
+
+	sup.stopWorker()
+
+	if gotAuth != "Bearer gui-secret-1234" {
+		t.Fatalf("expected Authorization Bearer header, got %q", gotAuth)
+	}
+	if gotCtrl != "internal-ctrl-secret-5678" {
+		t.Fatalf("expected %s header, got %q", serviceControlHeader, gotCtrl)
 	}
 }

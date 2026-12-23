@@ -38,6 +38,9 @@ func getLuxWigConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func updateLuxWigConfig(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	var update luxwig.ConfigUpdate
 	if err := render.DecodeJSON(r.Body, &update); err != nil {
 		render.Status(r, http.StatusBadRequest)
@@ -65,6 +68,9 @@ func updateLuxWigConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func lockLuxWig(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	var req struct {
 		Pin string `json:"pin"`
 	}
@@ -97,6 +103,9 @@ func lockLuxWig(w http.ResponseWriter, r *http.Request) {
 }
 
 func unlockLuxWig(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	var req struct {
 		Pin string `json:"pin"`
 	}
@@ -119,6 +128,9 @@ func unlockLuxWig(w http.ResponseWriter, r *http.Request) {
 }
 
 func syncLuxWigPolicy(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	res, err := luxwig.DefaultEngine.SyncNow(r.Context())
 	if err != nil {
 		switch {
@@ -160,6 +172,9 @@ func getLuxWigAuditRecent(w http.ResponseWriter, r *http.Request) {
 }
 
 func flushLuxWigAudit(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	sent, err := luxwig.DefaultEngine.FlushAudit(r.Context())
 	if err != nil {
 		render.Status(r, http.StatusBadGateway)

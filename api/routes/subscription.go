@@ -25,6 +25,9 @@ func subscriptionRouter() http.Handler {
 }
 
 func getResFromUrl(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	var reqParams map[string]string
 	if err := render.DecodeJSON(r.Body, &reqParams); err != nil {
 		render.Status(r, http.StatusBadRequest)
@@ -68,6 +71,9 @@ func getResFromUrl(w http.ResponseWriter, r *http.Request) {
 }
 
 func addSubscription(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	var req struct {
 		Proxies            []map[string]any `json:"proxies"`
 		SubscriptionUrl    string           `json:"subscriptionUrl"`
@@ -127,6 +133,9 @@ func getSubscriptions(w http.ResponseWriter, r *http.Request) {
 }
 
 func deleteSubscription(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	var req struct {
 		Id string `json:"id"`
 	}
@@ -145,6 +154,9 @@ func deleteSubscription(w http.ResponseWriter, r *http.Request) {
 }
 
 func updateSubscription(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	var req struct {
 		Subscription configuration.SubscriptionCfg `json:"subscription"`
 	}
@@ -163,6 +175,9 @@ func updateSubscription(w http.ResponseWriter, r *http.Request) {
 }
 
 func updateSubscriptionProxies(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	var req struct {
 		SubscriptionId string           `json:"subscriptionId"`
 		Proxies        []map[string]any `json:"proxies"`

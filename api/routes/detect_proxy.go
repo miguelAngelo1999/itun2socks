@@ -43,6 +43,9 @@ type DetectedPAC struct {
 //
 // POST /proxies/detect
 func detectProxies(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	osCfg := pac.DetectOSProxyConfig()
 
 	var pacCandidates []DetectedPAC

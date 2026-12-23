@@ -73,6 +73,9 @@ func getConnections(w http.ResponseWriter, r *http.Request) {
 }
 
 func closeConnection(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	id := chi.URLParam(r, "id")
 	connections := statistic.DefaultManager.Connections()
 	for _, c := range connections {
@@ -88,6 +91,9 @@ func closeConnection(w http.ResponseWriter, r *http.Request) {
 }
 
 func closeAllConnections(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	statistic.DefaultManager.CloseAllConnections()
 	render.NoContent(w, r)
 }

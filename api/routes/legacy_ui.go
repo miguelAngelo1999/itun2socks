@@ -19,6 +19,9 @@ var legacyDashboardHTML []byte
 //     the browser URL bar and history.
 //   - Otherwise requires a valid lux_token cookie (when serverSecret != "").
 func serveLegacyDashboard(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	if serverSecret != "" {
 		if tok := strings.TrimSpace(r.URL.Query().Get("token")); tok != "" {
 			if !safeEuqal(tok, serverSecret) {

@@ -2,9 +2,12 @@ package log
 
 import (
 	"os"
+	"path/filepath"
 	"runtime"
+	"sync"
 
 	"github.com/igoogolx/itun2socks/internal/constants"
+	"github.com/igoogolx/itun2socks/internal/policy"
 	cLog "github.com/igoogolx/itun2socks/pkg/clash/log"
 	"github.com/igoogolx/itun2socks/pkg/is_elevated"
 	log "github.com/sirupsen/logrus"
@@ -12,7 +15,9 @@ import (
 )
 
 type output struct {
-	logger *lumberjack.Logger
+	logger    *lumberjack.Logger
+	filePath  string
+	chownOnce sync.Once
 }
 
 func (o *output) Write(p []byte) (int, error) {
@@ -20,25 +25,36 @@ func (o *output) Write(p []byte) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	o.chownOnce.Do(func() {
+		policy.ChownToSudoUser(o.filePath)
+	})
 	return os.Stdout.Write(p)
 }
 
 func InitLog() {
 	filePath := constants.Path.LogFilePath()
+	logDir := filepath.Dir(filePath)
+	if err := os.MkdirAll(logDir, 0755); err == nil {
+		policy.ChownToSudoUser(logDir)
+	}
 	if runtime.GOOS == "darwin" && is_elevated.Get() {
-		err := os.Chmod(filePath, 0644)
-		if err != nil {
-			log.Warnln("fail to chang log file permissions:", err)
+		if _, err := os.Stat(filePath); err == nil {
+			err := os.Chmod(filePath, 0644)
+			if err != nil {
+				log.Warnln("fail to chang log file permissions:", err)
+			}
+			policy.ChownToSudoUser(filePath)
 		}
 	}
 	log.SetFormatter(&log.JSONFormatter{})
 	log.StandardLogger()
 	log.SetOutput(&output{
-		&lumberjack.Logger{
+		logger: &lumberjack.Logger{
 			Filename:   filePath,
 			MaxSize:    5, // megabytes
 			MaxBackups: 2,
 		},
+		filePath: filePath,
 	})
 }
 

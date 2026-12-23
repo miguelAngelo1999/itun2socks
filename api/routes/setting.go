@@ -55,6 +55,9 @@ func getSetting(w http.ResponseWriter, r *http.Request) {
 }
 
 func setSetting(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	var req configuration2.SettingCfg
 	if err := render.DecodeJSON(r.Body, &req); err != nil {
 		render.Status(r, http.StatusBadRequest)
@@ -97,6 +100,9 @@ func getExecutablePath(w http.ResponseWriter, r *http.Request) {
 }
 
 func resetConfig(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	err := configuration2.Reset()
 	if err != nil {
 		render.Status(r, http.StatusBadRequest)

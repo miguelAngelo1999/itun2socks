@@ -74,6 +74,9 @@ func getMitmStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func updateMitmConfig(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	var req struct {
 		Enabled            *bool    `json:"enabled"`
 		Scope              *string  `json:"scope"`
@@ -139,6 +142,9 @@ func updateMitmConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func installMitmCA(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	if err := mitm.DefaultEngine.CertManager.EnsureCA(); err != nil {
 		render.Status(r, http.StatusInternalServerError)
 		render.JSON(w, r, NewError("failed to generate MITM CA: "+err.Error()))
@@ -173,6 +179,9 @@ func installMitmCA(w http.ResponseWriter, r *http.Request) {
 }
 
 func uninstallMitmCA(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	cert := mitm.DefaultEngine.CertManager.CACertificate()
 	if cert != nil {
 		if err := uninstallSystemRootCert(cert); err != nil {
@@ -197,6 +206,9 @@ func uninstallMitmCA(w http.ResponseWriter, r *http.Request) {
 }
 
 func regenerateMitmCA(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	var req struct {
 		Reinstall bool `json:"reinstall"`
 	}
@@ -250,12 +262,18 @@ func getMitmTelemetry(w http.ResponseWriter, r *http.Request) {
 }
 
 func clearMitmTelemetry(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	host := strings.TrimSpace(r.URL.Query().Get("host"))
 	cleared := mitm.DefaultEngine.AutoSplice.ClearHost(host)
 	render.JSON(w, r, render.M{"cleared": cleared})
 }
 
 func updateMitmBypass(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	var req struct {
 		Host   string `json:"host"`
 		Action string `json:"action"` // "add" (default) | "remove"

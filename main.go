@@ -15,6 +15,7 @@ import (
 	"github.com/igoogolx/itun2socks/internal/configuration"
 	"github.com/igoogolx/itun2socks/internal/constants"
 	"github.com/igoogolx/itun2socks/internal/manager"
+	"github.com/igoogolx/itun2socks/internal/policy"
 	"github.com/igoogolx/itun2socks/pkg/log"
 	"github.com/igoogolx/itun2socks/pkg/sysproxy"
 )
@@ -61,6 +62,7 @@ func main() {
 
 	if userSID != "" {
 		sysproxy.SetTargetUserSID(userSID)
+		policy.SetTargetUserSID(userSID)
 	}
 
 	if !filepath.IsAbs(homeDir) {
@@ -71,11 +73,15 @@ func main() {
 		homeDir = reconcileWindowsHomeDir(homeDir, userConfigDir)
 	}
 	_ = os.MkdirAll(homeDir, os.ModePerm)
+	policy.ChownToSudoUser(homeDir)
 	constants.Path.SetHomeDir(homeDir)
 	log.InitLog()
 	ensureSingleInstance()
 	log.Infoln(log.FormatLog(log.InitPrefix, "using config: %v"), constants.Path.ConfigFilePath())
 	configuration.SetConfigFilePath(constants.Path.ConfigFilePath())
+	if err := configuration.SyncSeedIfUpdated(policy.IsRestrictedSession()); err != nil {
+		log.Warnln(log.FormatLog(log.ConfigurationPrefix, "failed to sync updated seed_config.json: %v"), err)
+	}
 	configuration.Init()
 	api.Start(port, secret)
 	if autoStart {

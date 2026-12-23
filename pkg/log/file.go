@@ -4,6 +4,7 @@ import (
 	"os"
 
 	"github.com/igoogolx/itun2socks/internal/constants"
+	"github.com/igoogolx/itun2socks/internal/policy"
 	"github.com/igoogolx/itun2socks/pkg/list"
 	log "github.com/sirupsen/logrus"
 )
@@ -14,6 +15,7 @@ func ReadFile(maxLen int) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	policy.ChownToSudoUser(filePath)
 	defer func(logFileHandler *os.File) {
 		err := logFileHandler.Close()
 		if err != nil {

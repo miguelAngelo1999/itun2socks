@@ -17,21 +17,27 @@ func (m *MixedProxyClient) RuntimeDetail(hubAddress string) (any, error) {
 	return m.tunClient.RuntimeDetail(hubAddress)
 }
 
-func (m *MixedProxyClient) Start() error {
-	sysErr := m.sysClient.Start()
-	tunErr := m.tunClient.Start()
+type startCloser interface {
+	Start() error
+	Close() error
+}
 
-	if sysErr != nil && tunErr != nil {
-		return fmt.Errorf("%v, %v", sysErr, tunErr)
+func startMixedComponents(sys, tun startCloser) error {
+	if sys == nil || tun == nil {
+		return fmt.Errorf("mixed proxy components must not be nil (sys=%v, tun=%v)", sys != nil, tun != nil)
 	}
-	if sysErr != nil {
-		return sysErr
+	if err := sys.Start(); err != nil {
+		return err
 	}
-	if tunErr != nil {
-		return tunErr
+	if err := tun.Start(); err != nil {
+		_ = sys.Close()
+		return err
 	}
-
 	return nil
+}
+
+func (m *MixedProxyClient) Start() error {
+	return startMixedComponents(m.sysClient, m.tunClient)
 }
 
 func (m *MixedProxyClient) Close() error {

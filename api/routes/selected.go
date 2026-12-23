@@ -14,6 +14,7 @@ import (
 	"github.com/igoogolx/itun2socks/internal/executor"
 	"github.com/igoogolx/itun2socks/internal/manager"
 	"github.com/igoogolx/itun2socks/internal/pac"
+	"github.com/igoogolx/itun2socks/internal/policy"
 	"github.com/igoogolx/itun2socks/internal/tunnel/statistic"
 	"github.com/igoogolx/itun2socks/pkg/clash/adapter"
 	C "github.com/igoogolx/itun2socks/pkg/clash/constant"
@@ -35,6 +36,9 @@ func proxyNameFromConfig(id string) string {
 }
 
 func setRuleSelectedId(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	var req map[string]string
 	if err := render.DecodeJSON(r.Body, &req); err != nil {
 		render.Status(r, http.StatusBadRequest)
@@ -69,6 +73,11 @@ var (
 )
 
 func setProxySelectedId(w http.ResponseWriter, r *http.Request) {
+	if st := policy.CurrentStatus(); st.IsRestricted && !st.Policy.AllowProxySwitching {
+		render.Status(r, http.StatusForbidden)
+		render.JSON(w, r, render.M{"error": "restricted by administrator policy"})
+		return
+	}
 	var req map[string]string
 	if err := render.DecodeJSON(r.Body, &req); err != nil {
 		render.Status(r, http.StatusBadRequest)

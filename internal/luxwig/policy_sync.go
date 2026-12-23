@@ -15,6 +15,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/igoogolx/itun2socks/internal/policy"
 )
 
 const (
@@ -319,6 +321,7 @@ func writePolicyCacheFile(path string, raw []byte) error {
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			return err
 		}
+		policy.ChownToSudoUser(dir)
 	}
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, raw, 0600); err != nil {
@@ -326,7 +329,10 @@ func writePolicyCacheFile(path string, raw []byte) error {
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
-		return os.WriteFile(path, raw, 0600)
+		if err2 := os.WriteFile(path, raw, 0600); err2 != nil {
+			return err2
+		}
 	}
+	policy.ChownToSudoUser(path)
 	return nil
 }

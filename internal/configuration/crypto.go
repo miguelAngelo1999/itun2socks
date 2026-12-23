@@ -1,11 +1,14 @@
 package configuration
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -15,6 +18,7 @@ import (
 	"time"
 
 	"github.com/igoogolx/itun2socks/internal/blackbox"
+	"github.com/igoogolx/itun2socks/internal/policy"
 )
 
 const encPrefix = "enc:"
@@ -197,6 +201,152 @@ func stripProxyPasswords(proxy map[string]any) map[string]any {
 // StripProxyPasswords is the exported version for use by other packages.
 func StripProxyPasswords(proxy map[string]any) map[string]any {
 	return stripProxyPasswords(proxy)
+}
+
+func isHttpOrSocks5Proxy(proxy map[string]any) bool {
+	if proxy == nil {
+		return false
+	}
+	t, _ := proxy["type"].(string)
+	switch strings.ToLower(strings.TrimSpace(t)) {
+	case "http", "socks5":
+		return true
+	default:
+		return false
+	}
+}
+
+// StripProxyCredentials returns a copy of proxies with password fields
+// ("password", "passwd", "auth_str") removed from http/socks5 proxies, and
+// "username" removed as well when stripUsernameForHttpSocks is true.
+// Non-http/socks5 proxy types are copied untouched so shared protocol secrets
+// are not broken.
+func StripProxyCredentials(proxies []map[string]any, stripUsernameForHttpSocks bool) []map[string]any {
+	if proxies == nil {
+		return nil
+	}
+	out := make([]map[string]any, len(proxies))
+	for i, p := range proxies {
+		if p == nil {
+			continue
+		}
+		cp := make(map[string]any, len(p))
+		for k, v := range p {
+			cp[k] = v
+		}
+		if isHttpOrSocks5Proxy(cp) {
+			for _, field := range passwordFields {
+				delete(cp, field)
+			}
+			if stripUsernameForHttpSocks {
+				delete(cp, "username")
+			}
+		}
+		out[i] = cp
+	}
+	return out
+}
+
+// ClearHttpSocksCredentials wipes password fields (and username when
+// clearUsername is true) from all http/socks5 proxies in the current config
+// file. Returns the number of proxy entries that had credentials cleared.
+func ClearHttpSocksCredentials(clearUsername bool) (int, error) {
+	mux.Lock()
+	defer mux.Unlock()
+	cfgPath := configFilePath.Load()
+	cleared, err := clearHttpSocksCredentialsAtPath(cfgPath, clearUsername, true)
+	return cleared, err
+}
+
+// ClearHttpSocksCredentialsAtPath wipes password fields (and username when
+// clearUsername is true) from all http/socks5 proxies in the config.json at
+// configPath directly on disk, leaving non-http/socks5 entries untouched.
+// Safe to call from LuxCoreService during WTS_SESSION_LOGOFF.
+func ClearHttpSocksCredentialsAtPath(configPath string, clearUsername bool) (int, error) {
+	if configPath == "" {
+		return 0, nil
+	}
+	if configPath == configFilePath.Load() {
+		mux.Lock()
+		defer mux.Unlock()
+		return clearHttpSocksCredentialsAtPath(configPath, clearUsername, true)
+	}
+	return clearHttpSocksCredentialsAtPath(configPath, clearUsername, false)
+}
+
+func clearHttpSocksCredentialsAtPath(configPath string, clearUsername bool, mirrorLegacy bool) (int, error) {
+	if configPath == "" {
+		return 0, nil
+	}
+	raw, err := os.ReadFile(configPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("read config for credential wipe: %w", err)
+	}
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+
+	// Preserve unknown top-level keys by editing via generic map.
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return 0, fmt.Errorf("parse config for credential wipe: %w", err)
+	}
+	rawProxies, ok := doc["proxy"].([]any)
+	if !ok || len(rawProxies) == 0 {
+		return 0, nil
+	}
+
+	cleared := 0
+	for _, entry := range rawProxies {
+		pm, ok := entry.(map[string]any)
+		if !ok || !isHttpOrSocks5Proxy(pm) {
+			continue
+		}
+		entryCleared := false
+		for _, field := range passwordFields {
+			if val, exists := pm[field]; exists {
+				if str, ok := val.(string); ok && str != "" {
+					entryCleared = true
+				}
+				delete(pm, field)
+			}
+		}
+		if clearUsername {
+			if val, exists := pm["username"]; exists {
+				if str, ok := val.(string); ok && str != "" {
+					entryCleared = true
+				}
+				delete(pm, "username")
+			}
+		}
+		if entryCleared {
+			delete(pm, "passwordSetAt")
+			cleared++
+		}
+	}
+
+	if cleared == 0 {
+		return 0, nil
+	}
+
+	out, err := json.MarshalIndent(doc, "", " ")
+	if err != nil {
+		return 0, fmt.Errorf("marshal config after credential wipe: %w", err)
+	}
+	tmpPath := configPath + ".wipe.tmp"
+	if err := os.WriteFile(tmpPath, out, 0600); err != nil {
+		return 0, fmt.Errorf("write temp config for credential wipe: %w", err)
+	}
+	if err := os.Rename(tmpPath, configPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return 0, fmt.Errorf("replace config after credential wipe: %w", err)
+	}
+	policy.ChownToSudoUser(configPath)
+	if mirrorLegacy {
+		mirrorLegacyWindowsConfig(out)
+	}
+	return cleared, nil
 }
 
 // LockProxyPassword sets the passwordLocked flag on a proxy.

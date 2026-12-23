@@ -2413,6 +2413,9 @@ func netSwitchStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func netSwitchTrigger(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	reason := "manual"
 	if r.Body != nil {
 		var req struct {
@@ -2452,6 +2455,9 @@ func netSwitchGetConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func netSwitchSetConfig(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	var req struct {
 		Enabled         *bool     `json:"enabled"`
 		StayConnected   *bool     `json:"stayConnected"`
@@ -2511,6 +2517,9 @@ func netSwitchSetConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func netSwitchManualSelect(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	var req struct {
 		ProxyID   string `json:"proxyId"`
 		ProxyName string `json:"proxyName"`

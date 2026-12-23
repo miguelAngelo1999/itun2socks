@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/igoogolx/itun2socks/internal/constants"
+	"github.com/igoogolx/itun2socks/internal/policy"
 	"github.com/igoogolx/itun2socks/pkg/log"
 )
 
@@ -121,6 +122,7 @@ func persist() {
 		return
 	}
 	_ = os.WriteFile(path, data, 0o644)
+	policy.ChownToSudoUser(path)
 }
 
 // ── Convenience recorders for common incidents ──────────────────────────────

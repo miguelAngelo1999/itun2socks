@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/igoogolx/itun2socks/internal/policy"
 )
 
 const (
@@ -198,6 +200,7 @@ func saveConfigFile(path string, cfg Config) error {
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			return err
 		}
+		policy.ChownToSudoUser(dir)
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
@@ -211,8 +214,11 @@ func saveConfigFile(path string, cfg Config) error {
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
-		return os.WriteFile(path, data, 0600)
+		if err2 := os.WriteFile(path, data, 0600); err2 != nil {
+			return err2
+		}
 	}
+	policy.ChownToSudoUser(path)
 	return nil
 }
 

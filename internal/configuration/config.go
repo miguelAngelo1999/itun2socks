@@ -1,6 +1,10 @@
 package configuration
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/igoogolx/itun2socks/internal/policy"
+)
 
 type Config struct {
 	Proxy         []map[string]any  `json:"proxy"`
@@ -206,12 +210,13 @@ func (s SettingCfg) EffectiveSendAppIdentity() bool {
 }
 
 // ShouldSuppressAutoStartForCredsPrompt reports whether auto-start must be
-// suppressed so the UI can prompt for credentials first. It returns true iff
-// mode (case- and whitespace-insensitive) is "login" or "always". On shared
-// computers this prevents traffic from leaking under the previous user's saved
-// password at boot/login.
+// suppressed so the UI can prompt for credentials first. Machine policy.json
+// overrides the user's config.json setting when managed and non-empty so a
+// standard user cannot bypass credential prompting by editing config.json.
+// It returns true iff the effective mode is "login" or "always".
 func ShouldSuppressAutoStartForCredsPrompt(mode string) bool {
-	switch strings.TrimSpace(strings.ToLower(mode)) {
+	effective := policy.EffectivePromptCredsOnLogin(mode)
+	switch strings.TrimSpace(strings.ToLower(effective)) {
 	case "login", "always":
 		return true
 	default:

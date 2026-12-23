@@ -78,6 +78,9 @@ func flushDNS(w http.ResponseWriter, r *http.Request) {
 }
 
 func resetProxy(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	var steps []sysproxy.RecoveryStep
 	stoppedCore := false
 	ok := true

@@ -4,10 +4,14 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	neturl "net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -20,6 +24,7 @@ import (
 	"github.com/igoogolx/itun2socks/internal/constants"
 	"github.com/igoogolx/itun2socks/internal/manager"
 	"github.com/igoogolx/itun2socks/internal/pac"
+	"github.com/igoogolx/itun2socks/internal/policy"
 	"github.com/igoogolx/itun2socks/internal/tunnel"
 	"github.com/igoogolx/itun2socks/pkg/clash/adapter"
 	"github.com/igoogolx/itun2socks/pkg/clash/component/dialer"
@@ -48,6 +53,7 @@ func proxyRouter() http.Handler {
 	r.Get("/delay/{proxyId}", getProxyDelay)
 	r.Get("/udp-test/{proxyId}", testProxyUdp)
 	r.Post("/detect", detectProxies)
+	r.Post("/clear-credentials", clearProxyCredentials)
 	r.Post("/check-cert", checkCert)
 	r.Post("/fetch-root-ca", fetchRootCA)
 	r.Post("/install-cert", installCert)
@@ -579,10 +585,12 @@ func getProxy(w http.ResponseWriter, r *http.Request) {
 		render.JSON(w, r, NewError(err.Error()))
 		return
 	}
-	// If password is locked, strip it from response
-	if locked, ok := proxy["passwordLocked"].(bool); ok && locked {
+	locked, _ := proxy["passwordLocked"].(bool)
+	if locked || (policy.IsRestrictedSession() && !isHttpOrSocks5Type(proxy["type"])) {
 		result := configuration.StripProxyPasswords(proxy)
-		result["passwordLocked"] = true
+		if locked {
+			result["passwordLocked"] = true
+		}
 		render.JSON(w, r, result)
 		return
 	}
@@ -628,6 +636,9 @@ func handleGetProxy(w http.ResponseWriter, r *http.Request) {
 }
 
 func addProxy(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	var req map[string]any
 	if err := render.DecodeJSON(r.Body, &req); err != nil {
 		render.Status(r, http.StatusBadRequest)
@@ -657,6 +668,9 @@ func addProxy(w http.ResponseWriter, r *http.Request) {
 }
 
 func deleteProxies(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	var req map[string][]string
 	if err := render.DecodeJSON(r.Body, &req); err != nil {
 		render.Status(r, http.StatusBadRequest)
@@ -676,6 +690,9 @@ func deleteProxies(w http.ResponseWriter, r *http.Request) {
 }
 
 func deleteAllProxies(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	err := configuration.DeleteAllProxies()
 	if err != nil {
 		render.Status(r, http.StatusInternalServerError)
@@ -684,6 +701,52 @@ func deleteAllProxies(w http.ResponseWriter, r *http.Request) {
 	}
 	pac.DefaultRegistry.Clear()
 	render.NoContent(w, r)
+}
+
+func proxyFieldEqual(a, b any) bool {
+	if sa, ok := a.(string); ok {
+		if sb, ok2 := b.(string); ok2 {
+			return strings.TrimSpace(sa) == strings.TrimSpace(sb)
+		}
+		return false
+	}
+	ja, errA := json.Marshal(a)
+	jb, errB := json.Marshal(b)
+	if errA == nil && errB == nil {
+		return string(ja) == string(jb)
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+func isHttpOrSocks5Type(v any) bool {
+	t, _ := v.(string)
+	switch strings.ToLower(strings.TrimSpace(t)) {
+	case "http", "socks5":
+		return true
+	default:
+		return false
+	}
+}
+
+func clearProxyCredentials(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ClearUsername bool `json:"clearUsername"`
+	}
+	if r.Body != nil {
+		if err := render.DecodeJSON(r.Body, &req); err != nil && !errors.Is(err, io.EOF) {
+			render.Status(r, http.StatusBadRequest)
+			render.JSON(w, r, ErrBadRequest)
+			return
+		}
+	}
+	cleared, err := configuration.ClearHttpSocksCredentials(req.ClearUsername)
+	if err != nil {
+		render.Status(r, http.StatusInternalServerError)
+		render.JSON(w, r, NewError(err.Error()))
+		return
+	}
+	blackbox.ClearAuthLatch()
+	render.JSON(w, r, render.M{"cleared": cleared})
 }
 
 func updateProxy(w http.ResponseWriter, r *http.Request) {
@@ -703,6 +766,68 @@ func updateProxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	effectiveProxy := req
+	if policy.IsRestrictedSession() {
+		existing, err := configuration.GetProxy(proxyId)
+		if err != nil || !isHttpOrSocks5Type(existing["type"]) {
+			render.Status(r, http.StatusForbidden)
+			render.JSON(w, r, render.M{"error": "restricted by administrator policy"})
+			return
+		}
+		for k, incomingVal := range req {
+			if k == "username" || k == "password" {
+				continue
+			}
+			existingVal, exists := existing[k]
+			if !exists {
+				if incomingVal == nil {
+					continue
+				}
+				if s, ok := incomingVal.(string); ok && strings.TrimSpace(s) == "" {
+					continue
+				}
+				render.Status(r, http.StatusForbidden)
+				render.JSON(w, r, render.M{"error": "restricted by administrator policy"})
+				return
+			}
+			if k == "pacUrl" {
+				if rawExisting, ok := existingVal.(string); ok {
+					existingVal = pac.NormalizePACURL(rawExisting)
+				}
+			}
+			if !proxyFieldEqual(existingVal, incomingVal) {
+				render.Status(r, http.StatusForbidden)
+				render.JSON(w, r, render.M{"error": "restricted by administrator policy"})
+				return
+			}
+		}
+		merged := make(map[string]any, len(existing)+2)
+		for k, v := range existing {
+			merged[k] = v
+		}
+		if u, ok := req["username"]; ok {
+			if uStr, ok := u.(string); ok {
+				merged["username"] = uStr
+			} else {
+				render.Status(r, http.StatusBadRequest)
+				render.JSON(w, r, ErrBadRequest)
+				return
+			}
+		}
+		if p, ok := req["password"]; ok {
+			if pStr, ok := p.(string); ok {
+				merged["password"] = pStr
+				delete(merged, "passwd")
+				delete(merged, "auth_str")
+			} else {
+				render.Status(r, http.StatusBadRequest)
+				render.JSON(w, r, ErrBadRequest)
+				return
+			}
+		}
+		effectiveProxy = merged
+	}
+
 	// Auto stop/start if the manager is running (allows save while active).
 	// Serialize under switchCtrl.transitionMu so concurrent watchdog / net-switch
 	// transitions cannot interleave during the brief Close->Start window.
@@ -714,7 +839,7 @@ func updateProxy(w http.ResponseWriter, r *http.Request) {
 		_ = manager.Close()
 	}
 
-	if err := configuration.UpdateProxy(proxyId, req); err != nil {
+	if err := configuration.UpdateProxy(proxyId, effectiveProxy); err != nil {
 		// Restart if we stopped
 		if wasRunning {
 			_ = manager.Start()
@@ -727,8 +852,8 @@ func updateProxy(w http.ResponseWriter, r *http.Request) {
 	// Credentials or proxy config changed — clear any prior auth latch and
 	// synchronize the PAC registry immediately (even while disconnected).
 	blackbox.ClearAuthLatch()
-	pacUrl, _ := req["pacUrl"].(string)
-	server, _ := req["server"].(string)
+	pacUrl, _ := effectiveProxy["pacUrl"].(string)
+	server, _ := effectiveProxy["server"].(string)
 
 	// Restart if it was running
 	if wasRunning {
@@ -743,6 +868,9 @@ func updateProxy(w http.ResponseWriter, r *http.Request) {
 }
 
 func lockProxyPassword(w http.ResponseWriter, r *http.Request) {
+	if rejectIfRestricted(w, r) {
+		return
+	}
 	proxyId := chi.URLParam(r, "proxyId")
 	if proxyId == "" {
 		render.Status(r, http.StatusBadRequest)
@@ -763,6 +891,14 @@ func resetProxyPassword(w http.ResponseWriter, r *http.Request) {
 		render.Status(r, http.StatusBadRequest)
 		render.JSON(w, r, ErrBadRequest)
 		return
+	}
+	if policy.IsRestrictedSession() {
+		existing, err := configuration.GetProxy(proxyId)
+		if err != nil || !isHttpOrSocks5Type(existing["type"]) {
+			render.Status(r, http.StatusForbidden)
+			render.JSON(w, r, render.M{"error": "restricted by administrator policy"})
+			return
+		}
 	}
 	if err := configuration.ResetProxyPassword(proxyId); err != nil {
 		render.Status(r, http.StatusInternalServerError)
