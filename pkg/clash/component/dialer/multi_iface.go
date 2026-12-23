@@ -9,8 +9,10 @@ import (
 )
 
 const (
-	multiIfaceCacheTTL = 60 * time.Second
-	multiIfaceStagger  = 150 * time.Millisecond
+	multiIfaceCacheTTL             = 60 * time.Second
+	multiIfaceStagger              = 400 * time.Millisecond
+	multiIfacePrimaryRecentStagger = 1200 * time.Millisecond
+	multiIfacePrimarySuccessTTL    = 60 * time.Second
 )
 
 type cachedIface struct {
@@ -19,8 +21,9 @@ type cachedIface struct {
 }
 
 var (
-	multiIfaceCacheMu sync.RWMutex
-	multiIfaceCache   = make(map[string]cachedIface)
+	multiIfaceCacheMu   sync.RWMutex
+	multiIfaceCache     = make(map[string]cachedIface)
+	primarySuccessCache = make(map[string]time.Time)
 
 	dialSingleFn     = dialSingle
 	listCandidatesFn = listMultiIfaceCandidates
@@ -31,7 +34,45 @@ var (
 func ClearMultiIfaceCache() {
 	multiIfaceCacheMu.Lock()
 	multiIfaceCache = make(map[string]cachedIface)
+	primarySuccessCache = make(map[string]time.Time)
 	multiIfaceCacheMu.Unlock()
+}
+
+func setPrimaryRecentSuccess(key string) {
+	multiIfaceCacheMu.Lock()
+	primarySuccessCache[key] = nowFn().Add(multiIfacePrimarySuccessTTL)
+	multiIfaceCacheMu.Unlock()
+}
+
+func evictPrimaryRecentSuccess(key string) {
+	multiIfaceCacheMu.Lock()
+	delete(primarySuccessCache, key)
+	multiIfaceCacheMu.Unlock()
+}
+
+func hasPrimaryRecentSuccess(key string) bool {
+	multiIfaceCacheMu.RLock()
+	expiresAt, ok := primarySuccessCache[key]
+	multiIfaceCacheMu.RUnlock()
+	if !ok {
+		return false
+	}
+	if nowFn().After(expiresAt) {
+		multiIfaceCacheMu.Lock()
+		if cur, exists := primarySuccessCache[key]; exists && nowFn().After(cur) {
+			delete(primarySuccessCache, key)
+		}
+		multiIfaceCacheMu.Unlock()
+		return false
+	}
+	return true
+}
+
+func effectiveMultiIfaceStagger(key string) time.Duration {
+	if hasPrimaryRecentSuccess(key) {
+		return multiIfacePrimaryRecentStagger
+	}
+	return multiIfaceStagger
 }
 
 func getCachedMultiIface(key string) string {
@@ -165,6 +206,7 @@ func dialContextMultiIface(ctx context.Context, network string, destination net.
 		cachedOpt.interfaceName = cached
 		cachedOpt.multiIfaceFallback = false
 		if conn, err := dialFn(ctx, network, destination, port, &cachedOpt); err == nil {
+			setCachedMultiIface(key, cached)
 			return conn, nil
 		}
 		evictCachedMultiIface(key, cached)
@@ -189,7 +231,7 @@ func dialContextMultiIface(ctx context.Context, network string, destination net.
 	}()
 
 	var primaryErr error
-	timer := time.NewTimer(multiIfaceStagger)
+	timer := time.NewTimer(effectiveMultiIfaceStagger(key))
 	select {
 	case res := <-primaryCh:
 		if !timer.Stop() {
@@ -199,8 +241,10 @@ func dialContextMultiIface(ctx context.Context, network string, destination net.
 			}
 		}
 		if res.err == nil && res.conn != nil {
+			setPrimaryRecentSuccess(key)
 			return res.conn, nil
 		}
+		evictPrimaryRecentSuccess(key)
 		primaryErr = res.err
 	case <-timer.C:
 		// Stagger elapsed and primary hasn't connected yet; launch alternates while
@@ -265,6 +309,8 @@ func dialContextMultiIface(ctx context.Context, network string, destination net.
 			raceCancel()
 			if res.ifaceName != "" {
 				setCachedMultiIface(key, res.ifaceName)
+			} else {
+				setPrimaryRecentSuccess(key)
 			}
 			// Drain and close any extra concurrent connections so no FDs leak.
 			go func() {
@@ -277,6 +323,9 @@ func dialContextMultiIface(ctx context.Context, network string, destination net.
 			return res.conn, nil
 		}
 		if res.err != nil {
+			if res.ifaceName == "" {
+				evictPrimaryRecentSuccess(key)
+			}
 			lastErr = res.err
 		}
 	}

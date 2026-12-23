@@ -240,3 +240,107 @@ func TestIsExcludedMultiIfaceIP(t *testing.T) {
 		}
 	}
 }
+
+func TestMultiIfaceStagger_ConstantsAndRecentPrimarySuccess(t *testing.T) {
+	ClearMultiIfaceCache()
+	origDial := dialSingleFn
+	origList := listCandidatesFn
+	origNow := nowFn
+	t.Cleanup(func() {
+		dialSingleFn = origDial
+		listCandidatesFn = origList
+		nowFn = origNow
+		ClearMultiIfaceCache()
+	})
+
+	if multiIfaceStagger != 400*time.Millisecond {
+		t.Fatalf("expected multiIfaceStagger to be 400ms, got %v", multiIfaceStagger)
+	}
+
+	now := time.Unix(1000, 0)
+	nowFn = func() time.Time { return now }
+
+	listCandidatesFn = func(network string) []string {
+		return []string{"en7", "en0"}
+	}
+
+	var primaryDelay time.Duration
+	var primaryFail atomic.Bool
+	var altCalls atomic.Int32
+	dialSingleFn = func(ctx context.Context, network string, destination net.IP, port string, opt *option) (net.Conn, error) {
+		if opt.interfaceName == "" {
+			if primaryFail.Load() {
+				return nil, errors.New("primary failed immediately")
+			}
+			if primaryDelay > 0 {
+				select {
+				case <-time.After(primaryDelay):
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			c1, c2 := net.Pipe()
+			_ = c2.Close()
+			return c1, nil
+		}
+		altCalls.Add(1)
+		c1, c2 := net.Pipe()
+		_ = c2.Close()
+		return c1, nil
+	}
+
+	opt := &option{multiIfaceFallback: true}
+	ip := net.ParseIP("10.8.0.1")
+	key := "10.8.0.1:8082"
+
+	// Before any primary success, stagger is base 400ms.
+	if got := effectiveMultiIfaceStagger(key); got != 400*time.Millisecond {
+		t.Fatalf("expected base stagger 400ms, got %v", got)
+	}
+
+	// Slow primary at 220ms (< 400ms) must NOT trigger alternate dials.
+	primaryDelay = 220 * time.Millisecond
+	c1, err := dialContextMultiIface(context.Background(), "tcp4", ip, "8082", opt)
+	if err != nil {
+		t.Fatalf("expected slow primary dial to succeed, got %v", err)
+	}
+	_ = c1.Close()
+	if altCalls.Load() != 0 {
+		t.Fatalf("expected 0 alternate dials at 220ms (<400ms stagger), got %d", altCalls.Load())
+	}
+
+	// Recent primary success must extend stagger to avoid duplicate dial bursts.
+	if got := effectiveMultiIfaceStagger(key); got <= 400*time.Millisecond {
+		t.Fatalf("expected extended stagger after recent primary success, got %v", got)
+	}
+
+	// At 550ms (> 400ms base, < extended stagger), alternate interfaces must still NOT be dialed.
+	primaryDelay = 550 * time.Millisecond
+	c2, err := dialContextMultiIface(context.Background(), "tcp4", ip, "8082", opt)
+	if err != nil {
+		t.Fatalf("expected slow primary dial after recent success to succeed, got %v", err)
+	}
+	_ = c2.Close()
+	if altCalls.Load() != 0 {
+		t.Fatalf("expected 0 alternate dials at 550ms after recent primary success, got %d", altCalls.Load())
+	}
+
+	// Hard primary failure must still fall back immediately without waiting for extended stagger.
+	primaryFail.Store(true)
+	start := time.Now()
+	c3, err := dialContextMultiIface(context.Background(), "tcp4", ip, "8082", opt)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("expected immediate fallback on primary hard failure, got %v", err)
+	}
+	_ = c3.Close()
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("expected immediate fallback on primary failure, took %v", elapsed)
+	}
+	if altCalls.Load() == 0 {
+		t.Fatalf("expected alternate interface to be dialed on primary failure")
+	}
+	if got := effectiveMultiIfaceStagger(key); got != 400*time.Millisecond {
+		t.Fatalf("expected primary failure to clear recent success cache and reset stagger to 400ms, got %v", got)
+	}
+}

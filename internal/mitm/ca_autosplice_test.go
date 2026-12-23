@@ -178,3 +178,48 @@ func TestPipeWebSocketFrames_FragmentReassemblyAndBlockHook(t *testing.T) {
 	assert.Equal(t, byte(0x88), back.Bytes()[0]) // FIN + Close opcode
 	assert.Equal(t, uint16(1008), uint16(back.Bytes()[2])<<8|uint16(back.Bytes()[3]))
 }
+
+type mockConnectAckConn struct {
+	net.Conn
+	acked chan error
+}
+
+func (m *mockConnectAckConn) RespondConnect(err error) error {
+	select {
+	case m.acked <- err:
+	default:
+	}
+	return err
+}
+
+func TestAckAndPeekClientHello_Sends200BeforeReading(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	acked := make(chan error, 1)
+	wrapped := &mockConnectAckConn{Conn: c2, acked: acked}
+
+	// Client only transmits TLS ClientHello AFTER CONNECT is acknowledged.
+	go func() {
+		if err := <-acked; err != nil {
+			return
+		}
+		client := tls.Client(c1, &tls.Config{
+			ServerName:         "no-deadlock.example.com",
+			NextProtos:         []string{"h2", "http/1.1"},
+			InsecureSkipVerify: true,
+		})
+		_ = client.Handshake()
+	}()
+
+	alpn, sni, peeked, hello, ok := ackAndPeekClientHello(wrapped)
+	require.True(t, ok)
+	assert.Equal(t, "no-deadlock.example.com", sni)
+	assert.Equal(t, []string{"h2", "http/1.1"}, alpn)
+	assert.True(t, LooksLikeTLSClientHello(hello))
+	// Confirm peeked replayConn still exposes Upstream() for CONNECT unwrapping.
+	up, hasUp := peeked.(interface{ Upstream() any })
+	require.True(t, hasUp)
+	assert.Same(t, wrapped, up.Upstream())
+}

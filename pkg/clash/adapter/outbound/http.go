@@ -5,17 +5,44 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/igoogolx/itun2socks/pkg/clash/component/dialer"
 	C "github.com/igoogolx/itun2socks/pkg/clash/constant"
 )
+
+const (
+	connectRetryBaseDelay = 50 * time.Millisecond
+	connectRetryJitter    = 50 * time.Millisecond
+)
+
+func connectRetryDelay() time.Duration {
+	return connectRetryBaseDelay + time.Duration(rand.Int64N(int64(connectRetryJitter)))
+}
+
+// isTransientConnectError reports whether a pre-payload CONNECT handshake
+// failed due to an abrupt upstream reset or EOF worth a single fast retry.
+func isTransientConnectError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	return errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF)
+}
 
 type Http struct {
 	*Base
@@ -71,23 +98,41 @@ func (h *Http) StreamConn(c net.Conn, metadata *C.Metadata) (net.Conn, error) {
 }
 
 // DialContext implements C.ProxyAdapter
-func (h *Http) DialContext(ctx context.Context, metadata *C.Metadata, opts ...dialer.Option) (_ C.Conn, err error) {
+func (h *Http) DialContext(ctx context.Context, metadata *C.Metadata, opts ...dialer.Option) (C.Conn, error) {
+	conn, retryable, err := h.dialOnce(ctx, metadata, opts...)
+	if err == nil || !retryable || !isTransientConnectError(err) || ctx.Err() != nil {
+		return conn, err
+	}
+
+	timer := time.NewTimer(connectRetryDelay())
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return nil, ctx.Err()
+	case <-timer.C:
+	}
+
+	conn, _, err = h.dialOnce(ctx, metadata, opts...)
+	return conn, err
+}
+
+func (h *Http) dialOnce(ctx context.Context, metadata *C.Metadata, opts ...dialer.Option) (_ C.Conn, retryable bool, err error) {
 	var c net.Conn
 	if h.via != "" {
 		// Proxy chaining: connect to upstream proxy first, then CONNECT to this proxy.
 		c, err = dialer.DialContext(ctx, "tcp", h.via, h.Base.DialOptions(opts...)...)
 		if err != nil {
-			return nil, fmt.Errorf("%s via %s connect error: %w", h.addr, h.via, err)
+			return nil, false, fmt.Errorf("%s via %s connect error: %w", h.addr, h.via, err)
 		}
 		tcpKeepAlive(c)
 		if err = h.connectVia(c, metadata); err != nil {
 			c.Close()
-			return nil, fmt.Errorf("%s via %s tunnel error: %w", h.addr, h.via, err)
+			return nil, true, fmt.Errorf("%s via %s tunnel error: %w", h.addr, h.via, err)
 		}
 	} else {
 		c, err = dialer.DialContext(ctx, "tcp", h.addr, h.Base.DialOptions(opts...)...)
 		if err != nil {
-			return nil, fmt.Errorf("%s connect error: %w", h.addr, err)
+			return nil, false, fmt.Errorf("%s connect error: %w", h.addr, err)
 		}
 		tcpKeepAlive(c)
 	}
@@ -98,10 +143,10 @@ func (h *Http) DialContext(ctx context.Context, metadata *C.Metadata, opts ...di
 
 	c, err = h.StreamConn(c, metadata)
 	if err != nil {
-		return nil, err
+		return nil, true, err
 	}
 
-	return NewConn(c, h), nil
+	return NewConn(c, h), false, nil
 }
 
 // proxyLabel returns a human-readable identifier for this upstream proxy,

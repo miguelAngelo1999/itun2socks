@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/igoogolx/itun2socks/pkg/clash/adapter/inbound"
+	N "github.com/igoogolx/itun2socks/pkg/clash/common/net"
 	"github.com/igoogolx/itun2socks/pkg/clash/component/nat"
 	P "github.com/igoogolx/itun2socks/pkg/clash/component/process"
 	"github.com/igoogolx/itun2socks/pkg/clash/component/resolver"
@@ -309,17 +311,20 @@ func handleTCPConn(connCtx C.ConnContext) {
 	metadata := connCtx.Metadata()
 	if !metadata.Valid() {
 		log.Warnln("[Metadata] not valid: %#v", metadata)
+		_ = N.RespondConnectIfPending(connCtx.Conn(), errors.New("invalid metadata"))
 		return
 	}
 
 	if err := preHandleMetadata(metadata); err != nil {
 		log.Debugln("[Metadata PreHandle] error: %s", err)
+		_ = N.RespondConnectIfPending(connCtx.Conn(), err)
 		return
 	}
 
 	proxy, rule, err := resolveMetadata(connCtx, metadata)
 	if err != nil {
 		log.Warnln("[Metadata] parse failed: %s", err.Error())
+		_ = N.RespondConnectIfPending(connCtx.Conn(), err)
 		return
 	}
 
@@ -338,10 +343,15 @@ func handleTCPConn(connCtx C.ConnContext) {
 		} else {
 			log.Warnln("[TCP] dial %s (match %s/%s) %s --> %s error: %s", proxy.Name(), rule.RuleType().String(), rule.Payload(), metadata.SourceAddress(), metadata.RemoteAddress(), err.Error())
 		}
+		_ = N.RespondConnectIfPending(connCtx.Conn(), err)
 		return
 	}
 	remoteConn = statistic.NewTCPTracker(remoteConn, statistic.DefaultManager, metadata, rule)
 	defer remoteConn.Close()
+	if ackErr := N.RespondConnectIfPending(connCtx.Conn(), nil); ackErr != nil {
+		log.Debugln("[TCP] fail to send CONNECT 200: %s", ackErr.Error())
+		return
+	}
 
 	switch true {
 	case metadata.SpecialProxy != "":

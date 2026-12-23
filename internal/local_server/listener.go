@@ -72,14 +72,51 @@ type Listener struct {
 	Port        int
 }
 
-func process() {
-	for t := range tcpIn {
-		go processTcp(t)
-	}
+func runQueues(
+	ctx context.Context,
+	tcp <-chan C.ConnContext,
+	udp <-chan *inbound.PacketAdapter,
+	onTcp func(C.ConnContext),
+	onUdp func(*inbound.PacketAdapter),
+) {
+	var wg sync.WaitGroup
+	wg.Add(2)
 
-	for u := range udpIn {
-		go processUdp(u)
-	}
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case t, ok := <-tcp:
+				if !ok {
+					return
+				}
+				go onTcp(t)
+			}
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case u, ok := <-udp:
+				if !ok {
+					return
+				}
+				go onUdp(u)
+			}
+		}
+	}()
+
+	wg.Wait()
+}
+
+func process() {
+	runQueues(context.Background(), tcpIn, udpIn, processTcp, processUdp)
 }
 
 func resolveLoopbackProcess(meta *C.Metadata) {

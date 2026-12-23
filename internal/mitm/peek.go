@@ -36,6 +36,11 @@ func (c *replayConn) Read(p []byte) (int, error) {
 	return c.Conn.Read(p)
 }
 
+// Upstream returns the underlying net.Conn for CONNECT response and half-close unwrapping.
+func (c *replayConn) Upstream() any {
+	return c.Conn
+}
+
 func (c *replayConn) prefixSnapshot() []byte {
 	if c.prefix == nil {
 		return nil

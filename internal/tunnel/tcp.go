@@ -11,6 +11,7 @@ import (
 	"github.com/igoogolx/itun2socks/internal/dns"
 	"github.com/igoogolx/itun2socks/internal/mitm"
 	"github.com/igoogolx/itun2socks/internal/tunnel/statistic"
+	N "github.com/igoogolx/itun2socks/pkg/clash/common/net"
 	"github.com/igoogolx/itun2socks/pkg/log"
 	"github.com/igoogolx/itun2socks/pkg/network_iface"
 	"github.com/sagernet/sing/common/bufio"
@@ -50,6 +51,10 @@ func handleTCPConn(ct conn.TcpConnContext) {
 		}
 	}
 	if meta.Host == "" && meta.DstPort == 443 {
+		if ackErr := N.RespondConnectIfPending(localConn, nil); ackErr != nil {
+			log.Debugln(log.FormatLog(log.TcpPrefix, "fail to send CONNECT 200 before SNI peek: %v"), ackErr)
+			return
+		}
 		_, sni, peekedConn, _ := mitm.PeekClientHelloTimeout(localConn, 250*time.Millisecond)
 		localConn = peekedConn
 		if sni != "" {
@@ -82,6 +87,11 @@ func handleTCPConn(ct conn.TcpConnContext) {
 		} else {
 			log.Warnln(log.FormatLog(log.TcpPrefix, "[DIAL_FAIL] %s%s via %s — %v"), target, procTag, policyLabel, err)
 		}
+		_ = N.RespondConnectIfPending(localConn, err)
+		return
+	}
+	if ackErr := N.RespondConnectIfPending(localConn, nil); ackErr != nil {
+		log.Debugln(log.FormatLog(log.TcpPrefix, "fail to send CONNECT 200 for %s: %v"), target, ackErr)
 		return
 	}
 	tracker := statistic.NewTCPTracker(remoteConn, statistic.DefaultManager, meta, rule)

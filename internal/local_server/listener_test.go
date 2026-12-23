@@ -1,10 +1,16 @@
 package local_server
 
 import (
+	"context"
 	"errors"
 	"net"
 	"strconv"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/igoogolx/itun2socks/pkg/clash/adapter/inbound"
+	C "github.com/igoogolx/itun2socks/pkg/clash/constant"
 )
 
 type failingCloser struct{ err error }
@@ -64,5 +70,78 @@ func TestListenerClose_IsIdempotentAndRestartable(t *testing.T) {
 		if err := l.Close(); err != nil {
 			t.Fatalf("second close #%d must be a no-op: %v", i+1, err)
 		}
+	}
+}
+
+func TestRunQueues_ProcessesTCPAndUDPConcurrentlyAndShutsDownOnContext(t *testing.T) {
+	tcpCh := make(chan C.ConnContext, 1)
+	udpCh := make(chan *inbound.PacketAdapter, 1)
+
+	var tcpSeen, udpSeen atomic.Int32
+	tcpHit := make(chan struct{}, 1)
+	udpHit := make(chan struct{}, 1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runQueues(ctx, tcpCh, udpCh,
+			func(_ C.ConnContext) {
+				tcpSeen.Add(1)
+				tcpHit <- struct{}{}
+			},
+			func(_ *inbound.PacketAdapter) {
+				udpSeen.Add(1)
+				udpHit <- struct{}{}
+			},
+		)
+	}()
+
+	// tcpCh stays open — previously udpCh was completely unreachable.
+	tcpCh <- nil
+	udpCh <- nil
+
+	select {
+	case <-tcpHit:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for tcpIn dispatch")
+	}
+	select {
+	case <-udpHit:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for udpIn dispatch (udpIn loop unreachable?)")
+	}
+	if tcpSeen.Load() != 1 || udpSeen.Load() != 1 {
+		t.Fatalf("expected both handlers to fire once, got tcp=%d udp=%d", tcpSeen.Load(), udpSeen.Load())
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("runQueues did not exit after context cancellation")
+	}
+}
+
+func TestRunQueues_ExitsCleanlyWhenChannelsClosed(t *testing.T) {
+	tcpCh := make(chan C.ConnContext)
+	udpCh := make(chan *inbound.PacketAdapter)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runQueues(context.Background(), tcpCh, udpCh,
+			func(_ C.ConnContext) {},
+			func(_ *inbound.PacketAdapter) {},
+		)
+	}()
+
+	close(tcpCh)
+	close(udpCh)
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("runQueues did not exit after both channels closed")
 	}
 }

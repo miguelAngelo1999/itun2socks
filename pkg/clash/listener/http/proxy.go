@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/igoogolx/itun2socks/pkg/clash/adapter/inbound"
 	"github.com/igoogolx/itun2socks/pkg/clash/common/cache"
@@ -13,6 +14,53 @@ import (
 	authStore "github.com/igoogolx/itun2socks/pkg/clash/listener/auth"
 	"github.com/igoogolx/itun2socks/pkg/clash/log"
 )
+
+type connectResponseConn struct {
+	net.Conn
+	major  int
+	minor  int
+	once   sync.Once
+	ackErr error
+}
+
+func newConnectResponseConn(conn net.Conn, major, minor int) *connectResponseConn {
+	if major <= 0 {
+		major = 1
+		minor = 1
+	}
+	return &connectResponseConn{
+		Conn:  conn,
+		major: major,
+		minor: minor,
+	}
+}
+
+// RespondConnect writes either "200 Connection established" (dialErr == nil)
+// or "502 Bad Gateway" (dialErr != nil) exactly once before tunnel relay.
+func (c *connectResponseConn) RespondConnect(dialErr error) error {
+	c.once.Do(func() {
+		if dialErr != nil {
+			_, c.ackErr = fmt.Fprintf(
+				c.Conn,
+				"HTTP/%d.%d %03d %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+				c.major, c.minor, http.StatusBadGateway, http.StatusText(http.StatusBadGateway),
+			)
+			return
+		}
+		// Manual writing to support CONNECT for http 1.0 (workaround for uplay client)
+		_, c.ackErr = fmt.Fprintf(
+			c.Conn,
+			"HTTP/%d.%d %03d %s\r\n\r\n",
+			c.major, c.minor, http.StatusOK, "Connection established",
+		)
+	})
+	return c.ackErr
+}
+
+// Upstream exposes the underlying conn for half-close unwrapping.
+func (c *connectResponseConn) Upstream() any {
+	return c.Conn
+}
 
 // PlainHTTPURLHandler is an optional hook (wired by Lux's executor) that
 // evaluates URL-* rules for plain HTTP requests arriving on the local HTTP
@@ -48,12 +96,8 @@ func HandleConn(c net.Conn, in chan<- C.ConnContext, cache *cache.LruCache) {
 
 		if trusted {
 			if request.Method == http.MethodConnect {
-				// Manual writing to support CONNECT for http 1.0 (workaround for uplay client)
-				if _, err = fmt.Fprintf(conn, "HTTP/%d.%d %03d %s\r\n\r\n", request.ProtoMajor, request.ProtoMinor, http.StatusOK, "Connection established"); err != nil {
-					break // close connection
-				}
-
-				in <- inbound.NewHTTPS(request, conn)
+				connectConn := newConnectResponseConn(conn, request.ProtoMajor, request.ProtoMinor)
+				in <- inbound.NewHTTPS(request, connectConn)
 
 				return // hijack connection
 			}

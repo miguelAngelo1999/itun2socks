@@ -16,6 +16,7 @@ import (
 	"github.com/igoogolx/itun2socks/internal/cfg/distribution/rule_engine"
 	"github.com/igoogolx/itun2socks/internal/constants"
 	"github.com/igoogolx/itun2socks/internal/luxwig"
+	N "github.com/igoogolx/itun2socks/pkg/clash/common/net"
 	C "github.com/igoogolx/itun2socks/pkg/clash/constant"
 	"github.com/igoogolx/itun2socks/pkg/log"
 )
@@ -53,11 +54,7 @@ func (e *Engine) HandleConn(
 
 	// Plain HTTP on port 80 (e.g. TUN mode): inspect URL rules directly without TLS.
 	if portStr == "80" {
-		if hostOnly != "" && e.ShouldInspectPlainHTTP(hostOnly, initialPolicy) {
-			e.processDecryptedStreamH1(ctx, clientConn, hostOnly, net.JoinHostPort(hostOnly, "80"), "http", meta, initialRule)
-			return nil, true
-		}
-		return nil, false
+		return nil, e.tryHandlePlainHTTPPort80(ctx, clientConn, hostOnly, meta, initialRule, initialPolicy)
 	}
 
 	// Determine whether this HTTPS connection should enter the MITM pipeline.
@@ -92,7 +89,10 @@ func (e *Engine) HandleConn(
 	}
 
 	// Stage 2: Peek ClientHello without consuming bytes (reads ALPN + SNI).
-	alpn, sni, peekedConn, capturedHello := PeekClientHello(clientConn)
+	alpn, sni, peekedConn, capturedHello, ok := ackAndPeekClientHello(clientConn)
+	if !ok {
+		return nil, true
+	}
 
 	// If first bytes aren't a TLS ClientHello (e.g. non-TLS protocol on 443),
 	// splice raw and replay verbatim.
@@ -230,6 +230,34 @@ const (
 	upstreamProbeMTLS
 	upstreamProbeTLSFailed
 )
+
+func (e *Engine) tryHandlePlainHTTPPort80(
+	ctx context.Context,
+	clientConn net.Conn,
+	hostOnly string,
+	meta *C.Metadata,
+	initialRule rule_engine.Rule,
+	initialPolicy constants.Policy,
+) bool {
+	if hostOnly == "" || !e.ShouldInspectPlainHTTP(hostOnly, initialPolicy) {
+		return false
+	}
+	if err := N.RespondConnectIfPending(clientConn, nil); err != nil {
+		return true
+	}
+	e.processDecryptedStreamH1(ctx, clientConn, hostOnly, net.JoinHostPort(hostOnly, "80"), "http", meta, initialRule)
+	return true
+}
+
+// ackAndPeekClientHello confirms a pending HTTP CONNECT with 200 before
+// peeking ClientHello so the client transmits its handshake instead of waiting.
+func ackAndPeekClientHello(clientConn net.Conn) (alpn []string, sni string, peeked net.Conn, hello []byte, ok bool) {
+	if err := N.RespondConnectIfPending(clientConn, nil); err != nil {
+		return nil, "", nil, nil, false
+	}
+	alpn, sni, peeked, hello = PeekClientHello(clientConn)
+	return alpn, sni, peeked, hello, true
+}
 
 // probeUpstreamTLS probes whether host:port requests a client certificate (mTLS)
 // or fails the upstream TLS handshake so MITM can splice raw before sending a

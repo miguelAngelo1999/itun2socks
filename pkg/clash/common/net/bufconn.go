@@ -42,3 +42,9 @@ func (c *BufferedConn) UnreadByte() error {
 func (c *BufferedConn) Buffered() int {
 	return c.r.Buffered()
 }
+
+// Upstream returns the wrapped net.Conn for sing/common/bufio half-close and
+// CONNECT response unwrapping.
+func (c *BufferedConn) Upstream() any {
+	return c.Conn
+}
