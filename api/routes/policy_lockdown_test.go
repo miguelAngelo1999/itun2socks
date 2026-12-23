@@ -93,18 +93,45 @@ func doReq(r http.Handler, method, path, body string) *httptest.ResponseRecorder
 
 func TestGetPolicyEndpoint(t *testing.T) {
 	setupPolicyRouteEnv(t, `{"version":1,"restrictStandardUsers":true,"promptCredsOnLogin":"login","clearCredsOnLogoff":true,"allowProxySwitching":false,"lockQuit":true,"defaultMode":"mixed"}`, false)
+	restoreSess := policy.SetOSSessionIDOverride(func(string) string { return "mac:1797245917:1798051588:501" })
+	defer restoreSess()
 	r := newTestAPIRouter()
 
 	rec := doReq(r, http.MethodGet, "/policy/", "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /policy expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
+	var raw map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("decode raw policy json: %v", err)
+	}
+	if raw["osSessionId"] != "mac:1797245917:1798051588:501" {
+		t.Fatalf("expected osSessionId in JSON response, got %v", raw["osSessionId"])
+	}
+	rawPol, _ := raw["policy"].(map[string]any)
+	if rawPol["promptAdmins"] != true {
+		t.Fatalf("expected policy.promptAdmins=true when omitted, got %v", rawPol["promptAdmins"])
+	}
 	var st policy.Status
 	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
 		t.Fatalf("decode policy status: %v", err)
 	}
-	if !st.Managed || st.IsAdmin || !st.IsRestricted || !st.Policy.LockQuit || st.Policy.AllowProxySwitching {
+	if !st.Managed || st.IsAdmin || !st.IsRestricted || !st.Policy.LockQuit || st.Policy.AllowProxySwitching || !st.Policy.PromptAdmins || st.OSSessionID != "mac:1797245917:1798051588:501" {
 		t.Fatalf("unexpected policy status: %+v", st)
+	}
+
+	// Explicit promptAdmins: false is exposed as false.
+	setupPolicyRouteEnv(t, `{"version":1,"promptAdmins":false}`, true)
+	rec2 := doReq(r, http.MethodGet, "/policy/", "")
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("GET /policy (promptAdmins=false) expected 200, got %d", rec2.Code)
+	}
+	var st2 policy.Status
+	if err := json.Unmarshal(rec2.Body.Bytes(), &st2); err != nil {
+		t.Fatalf("decode policy status 2: %v", err)
+	}
+	if st2.Policy.PromptAdmins {
+		t.Fatalf("expected promptAdmins=false when explicitly set, got %+v", st2)
 	}
 }
 
@@ -520,5 +547,71 @@ func TestClearCredentialsBeforeExitUsesEffectivePrompt(t *testing.T) {
 	}
 	if after2.Proxy[0]["username"] != "old" || after2.Proxy[0]["password"] != "oldpw" {
 		t.Fatalf("expected creds preserved when clearCredsOnLogoff=false and effectivePrompt=login, got %+v", after2.Proxy[0])
+	}
+}
+
+func TestClearCredentialsBeforeExitRespectsPromptAdmins(t *testing.T) {
+	// Case 1: Admin with promptAdmins=false and local promptCredsOnLogin="off"
+	// preserves credentials even when policy sets clearCredsOnLogoff=true & promptCredsOnLogin="always".
+	setupPolicyRouteEnv(t, `{"version":1,"restrictStandardUsers":true,"clearCredsOnLogoff":true,"promptCredsOnLogin":"always","promptAdmins":false}`, true)
+	cfg, err := configuration.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Setting.PromptCredsOnLogin = "off"
+	if err := configuration.Write(cfg); err != nil {
+		t.Fatal(err)
+	}
+	clearCredentialsBeforeExit()
+	afterAdminKeep, err := configuration.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterAdminKeep.Proxy[0]["username"] != "old" || afterAdminKeep.Proxy[0]["password"] != "oldpw" {
+		t.Fatalf("expected admin creds preserved when promptAdmins=false, got %+v", afterAdminKeep.Proxy[0])
+	}
+
+	// Case 2: Standard user with same policy (promptAdmins=false) IS wiped.
+	setupPolicyRouteEnv(t, `{"version":1,"restrictStandardUsers":true,"clearCredsOnLogoff":true,"promptCredsOnLogin":"always","promptAdmins":false}`, false)
+	cfgStd, err := configuration.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgStd.Setting.PromptCredsOnLogin = "off"
+	if err := configuration.Write(cfgStd); err != nil {
+		t.Fatal(err)
+	}
+	clearCredentialsBeforeExit()
+	afterStd, err := configuration.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u, _ := afterStd.Proxy[0]["username"].(string); u != "" {
+		t.Fatalf("expected standard user username cleared when promptAdmins=false, got %q", u)
+	}
+	if p, _ := afterStd.Proxy[0]["password"].(string); p != "" {
+		t.Fatalf("expected standard user password cleared when promptAdmins=false, got %q", p)
+	}
+
+	// Case 3: Admin with promptAdmins=true IS wiped.
+	setupPolicyRouteEnv(t, `{"version":1,"restrictStandardUsers":true,"clearCredsOnLogoff":true,"promptCredsOnLogin":"login","promptAdmins":true}`, true)
+	cfgAdminWipe, err := configuration.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgAdminWipe.Setting.PromptCredsOnLogin = "off"
+	if err := configuration.Write(cfgAdminWipe); err != nil {
+		t.Fatal(err)
+	}
+	clearCredentialsBeforeExit()
+	afterAdminWipe, err := configuration.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u, _ := afterAdminWipe.Proxy[0]["username"].(string); u != "" {
+		t.Fatalf("expected admin username cleared when promptAdmins=true, got %q", u)
+	}
+	if p, _ := afterAdminWipe.Proxy[0]["password"].(string); p != "" {
+		t.Fatalf("expected admin password cleared when promptAdmins=true, got %q", p)
 	}
 }

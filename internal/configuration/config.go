@@ -211,11 +211,21 @@ func (s SettingCfg) EffectiveSendAppIdentity() bool {
 
 // ShouldSuppressAutoStartForCredsPrompt reports whether auto-start must be
 // suppressed so the UI can prompt for credentials first. Machine policy.json
-// overrides the user's config.json setting when managed and non-empty so a
-// standard user cannot bypass credential prompting by editing config.json.
+// overrides the user's config.json setting when managed, non-empty, and
+// applicable to the account (standard user, or admin when promptAdmins is true)
+// so a restricted user cannot bypass credential prompting by editing config.json.
 // It returns true iff the effective mode is "login" or "always".
 func ShouldSuppressAutoStartForCredsPrompt(mode string) bool {
-	effective := policy.EffectivePromptCredsOnLogin(mode)
+	return ShouldSuppressAutoStartForCredsPromptForSID(mode, policy.GetTargetUserSID())
+}
+
+// ShouldSuppressAutoStartForCredsPromptForSID reports whether auto-start must
+// be suppressed for the specified desktop user SID so the UI can prompt for
+// credentials first. Callers running in a service process where
+// policy.GetTargetUserSID() is empty should pass the target session's SID.
+func ShouldSuppressAutoStartForCredsPromptForSID(mode string, userSID string) bool {
+	isAdmin := policy.IsDesktopUserAdmin(userSID)
+	effective := policy.EffectivePromptCredsOnLoginForAccount(mode, isAdmin)
 	switch strings.TrimSpace(strings.ToLower(effective)) {
 	case "login", "always":
 		return true

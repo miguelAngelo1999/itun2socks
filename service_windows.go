@@ -139,10 +139,10 @@ func (s *luxWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, chan
 					log.Infoln("[service] ignoring WTS_SESSION_LOGOFF for session %d (sid=%s != worker sid=%s)", sessionID, logoffSID, workerUserSID)
 					continue
 				}
-				go func(hd string) {
+				go func(hd, sid string) {
 					sup.stopWorker()
-					wipeCredsOnLogoff(hd)
-				}(workerHomeDir)
+					wipeCredsOnLogoff(hd, sid)
+				}(workerHomeDir, workerUserSID)
 			}
 		case svc.Stop, svc.Shutdown:
 			changes <- svc.Status{State: svc.StopPending}
@@ -247,18 +247,30 @@ func sessionUserSID(sessionID uint32) string {
 	return tu.User.Sid.String()
 }
 
-func wipeCredsOnLogoff(homeDir string) {
+func wipeCredsOnLogoff(homeDir, userSID string) {
 	if homeDir == "" {
 		return
 	}
 	pol, managed, _ := policy.Load()
-	if !managed {
-		return
+	isAdmin := policy.IsDesktopUserAdmin(userSID)
+	cfgPath := filepath.Join(homeDir, "config.json")
+	var cfgPrompt string
+	if cfgBytes, err := os.ReadFile(cfgPath); err == nil {
+		cfgBytes = bytes.TrimPrefix(cfgBytes, []byte{0xEF, 0xBB, 0xBF})
+		var cfg struct {
+			Setting struct {
+				PromptCredsOnLogin string `json:"promptCredsOnLogin"`
+			} `json:"setting"`
+		}
+		if json.Unmarshal(cfgBytes, &cfg) == nil {
+			cfgPrompt = cfg.Setting.PromptCredsOnLogin
+		}
 	}
-	if pol.ClearCredsOnLogoff || (pol.PromptCredsOnLogin != "" && pol.PromptCredsOnLogin != "off") {
-		clearUser := pol.PromptCredsOnLogin != "off" && pol.PromptCredsOnLogin != ""
-		cfgPath := filepath.Join(homeDir, "config.json")
-		_, _ = configuration.ClearHttpSocksCredentialsAtPath(cfgPath, clearUser)
+	effectivePrompt := policy.EffectivePromptCredsOnLoginForAccount(cfgPrompt, isAdmin)
+	clearByPolicy := policy.ShouldClearCredsOnLogoffForAccount(pol, managed, isAdmin)
+	clearByPrompt := effectivePrompt != "" && effectivePrompt != "off"
+	if clearByPolicy || clearByPrompt {
+		_, _ = configuration.ClearHttpSocksCredentialsAtPath(cfgPath, clearByPrompt)
 	}
 }
 
@@ -315,7 +327,7 @@ func tryPreStartOnLogon(sup *coreServiceSupervisor, bootPath string, controlPort
 	// -auto_start and start the tunnel under the previous user's saved password)
 	// when the UI must prompt for credentials on login. AutoStartOnBoot also
 	// enforces this, but suppressing here avoids launching the worker at all.
-	if configuration.ShouldSuppressAutoStartForCredsPrompt(cfg.Setting.PromptCredsOnLogin) {
+	if configuration.ShouldSuppressAutoStartForCredsPromptForSID(cfg.Setting.PromptCredsOnLogin, req.UserSID) {
 		return
 	}
 

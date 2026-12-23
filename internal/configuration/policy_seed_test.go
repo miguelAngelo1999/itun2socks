@@ -295,6 +295,39 @@ func TestShouldSuppressAutoStartHonorsMachinePolicy(t *testing.T) {
 	}
 }
 
+func TestShouldSuppressAutoStartForCredsPromptForSID(t *testing.T) {
+	_, _, polPath, _ := setupSeedTestEnv(t)
+	restoreAdmin := policy.SetAdminCheckOverride(func(sid string) bool {
+		return sid == "S-ADMIN"
+	})
+	defer restoreAdmin()
+
+	// promptAdmins omitted (default true) -> suppresses for both admin and standard.
+	if err := os.WriteFile(polPath, []byte(`{"version":1,"promptCredsOnLogin":"login"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if !ShouldSuppressAutoStartForCredsPromptForSID("off", "S-STD") {
+		t.Fatalf("expected standard user suppressed with promptAdmins default true")
+	}
+	if !ShouldSuppressAutoStartForCredsPromptForSID("off", "S-ADMIN") {
+		t.Fatalf("expected admin suppressed with promptAdmins default true")
+	}
+
+	// promptAdmins=false -> standard still suppressed, admin uses local mode.
+	if err := os.WriteFile(polPath, []byte(`{"version":1,"promptCredsOnLogin":"login","promptAdmins":false}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if !ShouldSuppressAutoStartForCredsPromptForSID("off", "S-STD") {
+		t.Fatalf("expected standard user still suppressed with promptAdmins=false")
+	}
+	if ShouldSuppressAutoStartForCredsPromptForSID("off", "S-ADMIN") {
+		t.Fatalf("expected admin NOT suppressed when promptAdmins=false and local mode is off")
+	}
+	if !ShouldSuppressAutoStartForCredsPromptForSID("always", "S-ADMIN") {
+		t.Fatalf("expected admin suppressed when promptAdmins=false and local mode is always")
+	}
+}
+
 func TestLoadSanitizedSeedConfigRequiresManagedPolicy(t *testing.T) {
 	_, _, _, seedPath := setupSeedTestEnv(t)
 	seedJSON := `{

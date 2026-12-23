@@ -165,8 +165,9 @@ func clearCredentialsBeforeExit() {
 	if cfg, err := configuration.Read(); err == nil {
 		userPromptMode = cfg.Setting.PromptCredsOnLogin
 	}
-	effectivePrompt := policy.EffectivePromptCredsOnLogin(userPromptMode)
-	if st.Policy.ClearCredsOnLogoff || effectivePrompt == "always" {
+	clearByPolicy := policy.ShouldClearCredsOnLogoffForAccount(st.Policy, st.Managed, st.IsAdmin)
+	effectivePrompt := policy.EffectivePromptCredsOnLoginForAccount(userPromptMode, st.IsAdmin)
+	if clearByPolicy || effectivePrompt == "always" {
 		clearUser := effectivePrompt != "" && effectivePrompt != "off"
 		if n, err := configuration.ClearHttpSocksCredentials(clearUser); err != nil {
 			log.Warnln("[exit] failed to clear http/socks5 credentials: %v", err)

@@ -23,6 +23,7 @@ const (
 type Policy struct {
 	Version               int    `json:"version"`
 	PromptCredsOnLogin    string `json:"promptCredsOnLogin"`
+	PromptAdmins          bool   `json:"promptAdmins"`
 	RestrictStandardUsers bool   `json:"restrictStandardUsers"`
 	ClearCredsOnLogoff    bool   `json:"clearCredsOnLogoff"`
 	AllowProxySwitching   bool   `json:"allowProxySwitching"`
@@ -36,6 +37,7 @@ type Status struct {
 	IsAdmin      bool   `json:"isAdmin"`
 	IsRestricted bool   `json:"isRestricted"`
 	SeedPresent  bool   `json:"seedPresent"`
+	OSSessionID  string `json:"osSessionId"`
 	Policy       Policy `json:"policy"`
 }
 
@@ -49,6 +51,9 @@ var (
 
 	adminCheckMu       sync.RWMutex
 	adminCheckOverride func(userSID string) bool
+
+	osSessionIDMu       sync.RWMutex
+	osSessionIDOverride func(userSID string) string
 )
 
 // DefaultPolicy returns the backwards-compatible default policy used when no
@@ -56,6 +61,7 @@ var (
 func DefaultPolicy() Policy {
 	return Policy{
 		Version:             PolicyVersion,
+		PromptAdmins:        true,
 		AllowProxySwitching: true,
 	}
 }
@@ -67,6 +73,7 @@ func failSafePolicy() Policy {
 	return Policy{
 		Version:               PolicyVersion,
 		PromptCredsOnLogin:    "login",
+		PromptAdmins:          false,
 		RestrictStandardUsers: true,
 		ClearCredsOnLogoff:    true,
 		AllowProxySwitching:   false,
@@ -177,6 +184,32 @@ func IsDesktopUserAdmin(userSID string) bool {
 	return isDesktopUserAdmin(userSID)
 }
 
+// SetOSSessionIDOverride overrides OS login session ID detection for tests and
+// returns a restore function. Pass nil to clear the override.
+func SetOSSessionIDOverride(fn func(userSID string) string) func() {
+	osSessionIDMu.Lock()
+	prev := osSessionIDOverride
+	osSessionIDOverride = fn
+	osSessionIDMu.Unlock()
+	return func() {
+		osSessionIDMu.Lock()
+		osSessionIDOverride = prev
+		osSessionIDMu.Unlock()
+	}
+}
+
+// CurrentOSSessionID returns an identifier for the active OS login session
+// (empty string if unavailable).
+func CurrentOSSessionID(userSID string) string {
+	osSessionIDMu.RLock()
+	override := osSessionIDOverride
+	osSessionIDMu.RUnlock()
+	if override != nil {
+		return override(userSID)
+	}
+	return currentOSSessionID(userSID)
+}
+
 // NormalizePromptCredsOnLogin normalizes promptCredsOnLogin values to "",
 // "off", "login", or "always". Invalid values normalize to "".
 func NormalizePromptCredsOnLogin(mode string) string {
@@ -229,20 +262,35 @@ func Load() (Policy, bool, error) {
 	return pol, true, nil
 }
 
-// EffectivePromptCredsOnLogin returns the machine policy's promptCredsOnLogin
-// when managed and non-empty, otherwise the normalized user setting.
-func EffectivePromptCredsOnLogin(userMode string) string {
+// EffectivePromptCredsOnLoginForAccount returns the machine policy's
+// promptCredsOnLogin when managed, non-empty, and applicable to the account
+// (standard user, or admin when promptAdmins is true); otherwise it returns
+// the normalized user setting.
+func EffectivePromptCredsOnLoginForAccount(userMode string, isAdmin bool) string {
 	pol, managed, _ := Load()
-	if managed && pol.PromptCredsOnLogin != "" {
+	if managed && pol.PromptCredsOnLogin != "" && (!isAdmin || pol.PromptAdmins) {
 		return pol.PromptCredsOnLogin
 	}
 	return NormalizePromptCredsOnLogin(userMode)
 }
 
+// EffectivePromptCredsOnLogin returns the effective promptCredsOnLogin mode
+// for the configured desktop user account.
+func EffectivePromptCredsOnLogin(userMode string) string {
+	return EffectivePromptCredsOnLoginForAccount(userMode, IsDesktopUserAdmin(GetTargetUserSID()))
+}
+
+// ShouldClearCredsOnLogoffForAccount reports whether machine policy requires
+// clearing saved proxy credentials on logoff/exit for the given account.
+func ShouldClearCredsOnLogoffForAccount(pol Policy, managed bool, isAdmin bool) bool {
+	return managed && pol.ClearCredsOnLogoff && (!isAdmin || pol.PromptAdmins)
+}
+
 // CurrentStatus computes the effective policy status for the current session.
 func CurrentStatus() Status {
 	pol, managed, _ := Load()
-	isAdmin := IsDesktopUserAdmin(GetTargetUserSID())
+	sid := GetTargetUserSID()
+	isAdmin := IsDesktopUserAdmin(sid)
 	seedPresent := false
 	if info, err := os.Stat(SeedConfigPath()); err == nil && !info.IsDir() {
 		seedPresent = true
@@ -252,6 +300,7 @@ func CurrentStatus() Status {
 		IsAdmin:      isAdmin,
 		IsRestricted: managed && pol.RestrictStandardUsers && !isAdmin,
 		SeedPresent:  seedPresent,
+		OSSessionID:  CurrentOSSessionID(sid),
 		Policy:       pol,
 	}
 }
